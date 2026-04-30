@@ -1,0 +1,10 @@
+[Unit]
+Description=AI News Digest scheduled job
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/kjan/ai-news-digest
+EnvironmentFile=/home/kjan/ai-news-digest/.env
+ExecStart=/usr/bin/npm run digest
+User=kjan

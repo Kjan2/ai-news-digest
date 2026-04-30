@@ -1,0 +1,15 @@
+[Unit]
+Description=AI News Digest web server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/kjan/ai-news-digest
+EnvironmentFile=/home/kjan/ai-news-digest/.env
+ExecStart=/usr/bin/npm run start
+Restart=always
+RestartSec=5
+User=kjan
+
+[Install]
+WantedBy=multi-user.target
