@@ -1,12 +1,88 @@
 import type {
+  ArticleLayout,
   ArticleListItem,
+  ArticleListResult,
+  ArticleQuery,
   DigestRecord,
-  JobRunRecord,
+  SiteStatusSnapshot,
   SourceConfig
 } from "../lib/types.js";
+import { cleanArticleText, escapeHtml, selectMeaningfulExcerpt } from "../lib/utils/text.js";
 import { formatReadableDate, formatReadableTimestamp } from "../lib/utils/time.js";
-import { escapeHtml, selectMeaningfulExcerpt } from "../lib/utils/text.js";
 import { renderLayout } from "./layout.js";
+
+type ArticleView = "raw" | "digested";
+
+function buildArticleListParams(query: ArticleQuery): URLSearchParams {
+  const params = new URLSearchParams();
+  if (query.q.trim()) {
+    params.set("q", query.q.trim());
+  }
+  if (query.source) {
+    params.set("source", query.source);
+  }
+  if (!query.excludeArxiv) {
+    params.set("excludeArxiv", "0");
+  }
+  for (const sourceId of query.excludedSources) {
+    params.append("excludeSource", sourceId);
+  }
+  if (query.category !== "all") {
+    params.set("category", query.category);
+  }
+  if (query.summary !== "all") {
+    params.set("summary", query.summary);
+  }
+  if (query.included !== "all") {
+    params.set("included", query.included);
+  }
+  if (query.layout !== "tiles") {
+    params.set("layout", query.layout);
+  }
+  return params;
+}
+
+function buildArticleListUrl(query: ArticleQuery, overrides: Partial<ArticleQuery> = {}): string {
+  const next: ArticleQuery = {
+    ...query,
+    ...overrides
+  };
+  const params = buildArticleListParams(next);
+  const search = params.toString();
+  return `${next.path}${search ? `?${search}` : ""}`;
+}
+
+function renderArticleQueryInputs(query: ArticleQuery, includePath = true): string {
+  return `
+    ${includePath ? `<input type="hidden" name="path" value="${escapeHtml(query.path)}" />` : ""}
+    <input type="hidden" name="q" value="${escapeHtml(query.q)}" />
+    <input type="hidden" name="source" value="${escapeHtml(query.source ?? "")}" />
+    <input type="hidden" name="excludeArxiv" value="${query.excludeArxiv ? "1" : "0"}" />
+    ${query.excludedSources.map((sourceId) => `<input type="hidden" name="excludeSource" value="${escapeHtml(sourceId)}" />`).join("")}
+    <input type="hidden" name="category" value="${escapeHtml(query.category)}" />
+    <input type="hidden" name="summary" value="${escapeHtml(query.summary)}" />
+    <input type="hidden" name="included" value="${escapeHtml(query.included)}" />
+    <input type="hidden" name="layout" value="${escapeHtml(query.layout)}" />
+  `;
+}
+
+function buildReaderUrl(itemId: number, query: ArticleQuery, view?: ArticleView): string {
+  const params = new URLSearchParams();
+  if (view) {
+    params.set("view", view);
+  }
+  params.set("returnTo", buildArticleListUrl(query));
+  return `/articles/${itemId}?${params.toString()}`;
+}
+
+function buildReaderLocation(itemId: number, returnTo: string, view?: ArticleView): string {
+  const params = new URLSearchParams();
+  if (view) {
+    params.set("view", view);
+  }
+  params.set("returnTo", returnTo);
+  return `/articles/${itemId}?${params.toString()}`;
+}
 
 function renderArchive(archiveDates: string[], activeDate: string | null): string {
   if (archiveDates.length === 0) {
@@ -32,12 +108,31 @@ function filterVisibleTags(tags: string[]): string[] {
   return tags.filter((tag) => tag !== "fallback");
 }
 
-function renderIcon(kind: "digest" | "raw"): string {
+function renderDigestBadge(digestDate: string | null): string {
+  if (!digestDate) {
+    return "";
+  }
+
+  return `<span class="digest-badge">In digest ${escapeHtml(digestDate)}</span>`;
+}
+
+function renderIcon(kind: "digest" | "raw" | "reader"): string {
   if (kind === "digest") {
     return `
       <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
         <path d="M12 3l1.7 4.8L18.5 9l-4.8 1.2L12 15l-1.7-4.8L5.5 9l4.8-1.2z"></path>
         <path d="M19 14l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9z"></path>
+      </svg>
+    `;
+  }
+
+  if (kind === "reader") {
+    return `
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M5.5 6.5A2.5 2.5 0 0 1 8 4h10.5v15H8a2.5 2.5 0 0 0-2.5 2.5z"></path>
+        <path d="M5.5 6.5V19"></path>
+        <path d="M8.5 8.5h7"></path>
+        <path d="M8.5 12h7"></path>
       </svg>
     `;
   }
@@ -52,13 +147,200 @@ function renderIcon(kind: "digest" | "raw"): string {
   `;
 }
 
-function renderToggleButton(itemId: number, targetView: "raw" | "digested"): string {
+function renderToggleButton(itemId: number, targetView: ArticleView, query: ArticleQuery): string {
   const label = targetView === "digested" ? "Digest article" : "Show raw article";
   const buttonClass = targetView === "digested" ? "icon-button" : "icon-button icon-button--active";
 
   return `
     <form hx-post="/articles/${itemId}/toggle" hx-target="#article-card-${itemId}" hx-swap="outerHTML">
       <input type="hidden" name="view" value="${targetView}" />
+      <input type="hidden" name="layout" value="${query.layout}" />
+      <input type="hidden" name="returnTo" value="${escapeHtml(buildArticleListUrl(query))}" />
+      <button type="submit" class="${buttonClass}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">
+        ${renderIcon(targetView === "digested" ? "digest" : "raw")}
+      </button>
+    </form>
+  `;
+}
+
+function renderReaderLinkButton(itemId: number, query: ArticleQuery): string {
+  const readerUrl = buildReaderUrl(itemId, query);
+  return `
+    <a class="icon-button" href="${escapeHtml(readerUrl)}" aria-label="Read in reader" title="Read in reader">
+      ${renderIcon("reader")}
+    </a>
+  `;
+}
+
+function renderLayoutSwitch(query: ArticleQuery): string {
+  return `
+    <div class="layout-switch" role="group" aria-label="Article layout">
+      <a href="${escapeHtml(buildArticleListUrl(query, { layout: "tiles" }))}" class="layout-switch__option${query.layout === "tiles" ? " layout-switch__option--active" : ""}">Tiles</a>
+      <a href="${escapeHtml(buildArticleListUrl(query, { layout: "rows" }))}" class="layout-switch__option${query.layout === "rows" ? " layout-switch__option--active" : ""}">Horizontal</a>
+    </div>
+  `;
+}
+
+function renderFilters(query: ArticleQuery, sources: SourceConfig[], articleList: ArticleListResult): string {
+  const clearUrl = buildArticleListUrl({
+    ...query,
+    q: "",
+    source: null,
+    excludeArxiv: true,
+    excludedSources: [],
+    category: "all",
+    summary: "all",
+    included: "all"
+  });
+
+  return `
+    <form class="filter-form panel" action="${escapeHtml(query.path)}" method="get">
+      <input type="hidden" name="layout" value="${escapeHtml(query.layout)}" />
+      <div class="filter-grid">
+        <label class="filter-field filter-field--search">
+          <span class="filter-label">Search</span>
+          <input type="search" name="q" value="${escapeHtml(query.q)}" placeholder="Search titles, raw text, or stored summaries" />
+        </label>
+        <label class="filter-field">
+          <span class="filter-label">Source</span>
+          <select name="source">
+            <option value="">All sources</option>
+            ${sources.map((source) => `<option value="${escapeHtml(source.id)}"${query.source === source.id ? " selected" : ""}>${escapeHtml(source.name)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="filter-field">
+          <span class="filter-label">Excluded sources</span>
+          <select name="excludeSource" multiple size="${Math.min(Math.max(sources.length, 4), 8)}">
+            ${sources.map((source) => `<option value="${escapeHtml(source.id)}"${query.excludedSources.includes(source.id) ? " selected" : ""}>${escapeHtml(source.name)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="filter-field">
+          <span class="filter-label">Category</span>
+          <select name="category">
+            <option value="all"${query.category === "all" ? " selected" : ""}>All categories</option>
+            <option value="industry"${query.category === "industry" ? " selected" : ""}>Industry</option>
+            <option value="research"${query.category === "research" ? " selected" : ""}>Research</option>
+          </select>
+        </label>
+        <label class="filter-field">
+          <span class="filter-label">Summary</span>
+          <select name="summary">
+            <option value="all"${query.summary === "all" ? " selected" : ""}>All articles</option>
+            <option value="digested"${query.summary === "digested" ? " selected" : ""}>Digest ready</option>
+            <option value="raw"${query.summary === "raw" ? " selected" : ""}>Raw only</option>
+          </select>
+        </label>
+        <label class="filter-field">
+          <span class="filter-label">Digest inclusion</span>
+          <select name="included">
+            <option value="all"${query.included === "all" ? " selected" : ""}>All articles</option>
+            <option value="latest_digest"${query.included === "latest_digest" ? " selected" : ""}>In latest digest</option>
+            <option value="not_in_latest_digest"${query.included === "not_in_latest_digest" ? " selected" : ""}>Not in latest digest</option>
+          </select>
+        </label>
+        <label class="filter-field filter-field--checkbox">
+          <span class="filter-label">Default research filter</span>
+          <span class="checkbox-field">
+            <input type="hidden" name="excludeArxiv" value="0" />
+            <input type="checkbox" name="excludeArxiv" value="1"${query.excludeArxiv ? " checked" : ""} />
+            <span>Exclude arXiv by default</span>
+          </span>
+        </label>
+      </div>
+      <div class="filter-actions">
+        <div class="results-summary">
+          <strong>Showing ${articleList.visibleCount}</strong>
+          <span class="muted">of ${articleList.totalCount} recent articles</span>
+        </div>
+        <div class="toolbar__row">
+          <button type="submit">Apply filters</button>
+          <a class="text-link" href="${escapeHtml(clearUrl)}">Clear filters</a>
+        </div>
+      </div>
+    </form>
+  `;
+}
+
+function splitIntoReadingParagraphs(value: string): string[] {
+  const clean = cleanArticleText(value);
+  if (!clean) {
+    return [];
+  }
+
+  const sentences = clean
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+  if (sentences.length === 0) {
+    return [clean];
+  }
+
+  const paragraphs: string[] = [];
+  let current = "";
+  for (const sentence of sentences) {
+    if (current && current.length + sentence.length > 520) {
+      paragraphs.push(current);
+      current = sentence;
+      continue;
+    }
+    current = current ? `${current} ${sentence}` : sentence;
+  }
+  if (current) {
+    paragraphs.push(current);
+  }
+
+  return paragraphs;
+}
+
+function renderReaderCopy(item: ArticleListItem, view: ArticleView): string {
+  if (view === "digested" && item.summary) {
+    const visibleTags = filterVisibleTags(item.summary.tags);
+    return `
+      <section class="reader-copy">
+        <p class="reader-summary">${escapeHtml(item.summary.shortSummary)}</p>
+        <p class="muted">${escapeHtml(item.summary.whyItMatters)}</p>
+        ${visibleTags.length > 0 ? `<div>${visibleTags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
+        <div class="reader-copy">
+          ${splitIntoReadingParagraphs(item.summary.longSummary).map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join("")}
+        </div>
+      </section>
+    `;
+  }
+
+  const paragraphs = splitIntoReadingParagraphs(item.contentText);
+  if (paragraphs.length === 0) {
+    return `<p class="reader-empty">No readable text is stored for this article yet.</p>`;
+  }
+
+  return `
+    <section class="reader-copy">
+      ${paragraphs.map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join("")}
+    </section>
+  `;
+}
+
+function renderReaderModeSwitch(item: ArticleListItem, view: ArticleView, returnTo: string): string {
+  if (!item.summary) {
+    return `<span class="muted">Digest view will appear after a summary is generated.</span>`;
+  }
+
+  return `
+    <div class="layout-switch" role="group" aria-label="Reader mode">
+      <a href="${escapeHtml(buildReaderLocation(item.id, returnTo, "digested"))}" class="layout-switch__option${view === "digested" ? " layout-switch__option--active" : ""}">Digest view</a>
+      <a href="${escapeHtml(buildReaderLocation(item.id, returnTo, "raw"))}" class="layout-switch__option${view === "raw" ? " layout-switch__option--active" : ""}">Raw text</a>
+    </div>
+  `;
+}
+
+function renderReaderToggleButton(item: ArticleListItem, view: ArticleView, returnTo: string): string {
+  const targetView = view === "digested" ? "raw" : "digested";
+  const label = targetView === "digested" ? "Digest article" : "Show raw article";
+  const buttonClass = targetView === "digested" ? "icon-button" : "icon-button icon-button--active";
+
+  return `
+    <form hx-post="/articles/${item.id}/reader-toggle" hx-target="#reader-panel-${item.id}" hx-swap="outerHTML">
+      <input type="hidden" name="view" value="${targetView}" />
+      <input type="hidden" name="returnTo" value="${escapeHtml(returnTo)}" />
       <button type="submit" class="${buttonClass}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">
         ${renderIcon(targetView === "digested" ? "digest" : "raw")}
       </button>
@@ -69,19 +351,22 @@ function renderToggleButton(itemId: number, targetView: "raw" | "digested"): str
 export function renderArticleCard(
   item: ArticleListItem,
   options: {
-    view?: "raw" | "digested";
+    query: ArticleQuery;
+    view?: ArticleView;
     errorMessage?: string;
-  } = {}
+  }
 ): string {
   const view = options.view === "digested" ? "digested" : "raw";
-  const preview = selectMeaningfulExcerpt(item.contentText, item.title, 240);
+  const preview = selectMeaningfulExcerpt(item.contentText, item.title, options.query.layout === "rows" ? 520 : 240);
   const title = view === "digested" && item.summary ? item.summary.title : item.title;
   const summary = item.summary;
   const visibleTags = summary ? filterVisibleTags(summary.tags) : [];
   const body = view === "digested" && summary
     ? `
-      <p>${escapeHtml(summary.shortSummary)}</p>
-      <p class="muted">${escapeHtml(summary.whyItMatters)}</p>
+      <div class="article-card__body article-card__body--${options.query.layout}">
+        <p class="article-card__lede">${escapeHtml(summary.shortSummary)}</p>
+        <p class="muted">${escapeHtml(summary.whyItMatters)}</p>
+      </div>
       ${visibleTags.length > 0 ? `<div>${visibleTags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
       <details>
         <summary>Expand</summary>
@@ -89,26 +374,32 @@ export function renderArticleCard(
       </details>
     `
     : `
-      <p>${escapeHtml(preview)}</p>
+      <div class="article-card__body article-card__body--${options.query.layout}">
+        <p class="article-card__lede">${escapeHtml(preview)}</p>
+      </div>
     `;
   const metaLabel = view === "digested" ? "Digested" : "Article";
   const toggleTargetView = view === "digested" ? "raw" : "digested";
+  const readerUrl = buildReaderUrl(item.id, options.query);
 
   return `
-    <article id="article-card-${item.id}" class="article-card${view === "digested" ? " article-card--digested" : ""}">
+    <article id="article-card-${item.id}" class="article-card article-card--${options.query.layout}${view === "digested" ? " article-card--digested" : ""}">
       <div class="article-card__top">
         <div class="article-card__meta">
           <span class="source-name">${escapeHtml(item.sourceName)}</span>
           <span class="muted">${escapeHtml(formatReadableTimestamp(item.publishedAt))}</span>
+          ${renderDigestBadge(item.latestDigestDate)}
         </div>
-        ${renderToggleButton(item.id, toggleTargetView)}
+        <div class="article-card__actions">
+          ${renderReaderLinkButton(item.id, options.query)}
+          ${renderToggleButton(item.id, toggleTargetView, options.query)}
+        </div>
       </div>
       <div class="stack-tight">
         <p class="eyebrow">${metaLabel}</p>
-        <h3><a class="source-link" href="${escapeHtml(item.sourceUrl)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a></h3>
+        <h3><a class="source-link" href="${escapeHtml(readerUrl)}">${escapeHtml(title)}</a></h3>
         ${body}
         <div class="article-card__footer">
-          <a class="source-link" href="${escapeHtml(item.sourceUrl)}" target="_blank" rel="noreferrer">Open original</a>
           ${view === "raw" && summary ? "<span class=\"muted\">Digest ready</span>" : ""}
         </div>
         ${options.errorMessage ? `<p class="status-message">${escapeHtml(options.errorMessage)}</p>` : ""}
@@ -118,39 +409,51 @@ export function renderArticleCard(
 }
 
 export function renderArticlesPanel(options: {
-  rawItems: ArticleListItem[];
+  articleList: ArticleListResult;
+  query: ArticleQuery;
+  sources: SourceConfig[];
   statusMessage?: string;
 }): string {
   return `
     <section id="articles-screen" class="stack">
       <section class="toolbar">
-        <form hx-post="/articles/refresh" hx-target="#articles-screen" hx-swap="outerHTML">
-          <button type="submit">Fetch</button>
-        </form>
-        ${renderDigestStatus(options.statusMessage ?? "Fetch the latest items and digest only the articles you choose.", "article-refresh-status")}
+        <div class="toolbar__row">
+          <form hx-post="/articles/refresh" hx-target="#articles-screen" hx-swap="outerHTML">
+            ${renderArticleQueryInputs(options.query)}
+            <button type="submit">Fetch</button>
+          </form>
+          ${renderLayoutSwitch(options.query)}
+          ${renderDigestStatus(options.statusMessage ?? "Fetch the latest items and read them here before deciding what belongs in the digest.", "article-refresh-status")}
+        </div>
+        ${renderFilters(options.query, options.sources, options.articleList)}
       </section>
-      <section class="article-grid">
-        ${options.rawItems.length > 0
-          ? options.rawItems.map((item) => renderArticleCard(item, { view: "raw" })).join("")
-          : "<section class=\"panel stack\"><p class=\"muted\">No raw articles are stored yet. Fetch them first.</p></section>"}
+      <section class="article-grid article-grid--${options.query.layout}">
+        ${options.articleList.items.length > 0
+          ? options.articleList.items.map((item) => renderArticleCard(item, { view: "raw", query: options.query })).join("")
+          : "<section class=\"panel stack\"><p class=\"muted\">No articles match the current filters yet.</p></section>"}
       </section>
     </section>
   `;
 }
 
 export function renderArticlesPage(options: {
-  rawItems: ArticleListItem[];
-  lastJobRun: JobRunRecord | null;
+  articleList: ArticleListResult;
+  query: ArticleQuery;
+  sources: SourceConfig[];
+  siteStatus: SiteStatusSnapshot;
   statusMessage?: string;
 }): string {
   return renderLayout({
     title: "AI News Digest",
     heading: "All Articles",
     content: renderArticlesPanel({
-      rawItems: options.rawItems,
+      articleList: options.articleList,
+      query: options.query,
+      sources: options.sources,
       statusMessage: options.statusMessage
     }),
-    lastJobRun: options.lastJobRun
+    siteStatus: options.siteStatus,
+    mainClass: "main--wide"
   });
 }
 
@@ -158,12 +461,20 @@ function renderDigestEntries(digest: DigestRecord): string {
   return digest.entries
     .map((entry) => {
       const visibleTags = filterVisibleTags(entry.tags);
+      const sourceLinks = entry.sourceLinks
+        .map((link) => `<a class="source-link" href="${escapeHtml(link.url)}" target="_blank" rel="noreferrer">${escapeHtml(link.sourceName)}</a>`)
+        .join(" · ");
+
       return `
-      <article class="digest-entry">
+      <article class="digest-entry stack-tight">
         <h3><a class="source-link" href="${escapeHtml(entry.canonicalUrl)}" target="_blank" rel="noreferrer">${escapeHtml(entry.title)}</a></h3>
         <p>${escapeHtml(entry.shortSummary)}</p>
         <p class="muted">${escapeHtml(entry.whyItMatters)}</p>
         ${visibleTags.length > 0 ? `<div>${visibleTags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
+        <div class="digest-entry__sources">
+          <span class="muted">Sources</span>
+          <span>${sourceLinks}</span>
+        </div>
       </article>
     `;
     })
@@ -173,16 +484,18 @@ function renderDigestEntries(digest: DigestRecord): string {
 export function renderDigestPage(options: {
   digest: DigestRecord | null;
   archiveDates: string[];
-  lastJobRun: JobRunRecord | null;
+  siteStatus: SiteStatusSnapshot;
   statusMessage?: string;
 }): string {
   const activeDate = options.digest?.digestDate ?? null;
   const content = `
     <section class="toolbar">
-      <form hx-post="/refresh" hx-target="#digest-refresh-status" hx-swap="outerHTML">
-        <button type="submit">Build Digest</button>
-      </form>
-      ${renderDigestStatus(options.statusMessage ?? "Run the full pipeline only when you need the ranked daily digest.", "digest-refresh-status")}
+      <div class="toolbar__row">
+        <form hx-post="/refresh" hx-target="#digest-refresh-status" hx-swap="outerHTML">
+          <button type="submit">Build digest</button>
+        </form>
+        ${renderDigestStatus(options.statusMessage ?? "Run the full pipeline only when you need a fresh ranked digest.", "digest-refresh-status")}
+      </div>
     </section>
     ${options.digest
       ? `
@@ -205,13 +518,13 @@ export function renderDigestPage(options: {
     title: options.digest ? `AI digest ${options.digest.digestDate}` : "AI digest",
     heading: "Daily Digest",
     content,
-    lastJobRun: options.lastJobRun
+    siteStatus: options.siteStatus
   });
 }
 
 export function renderSourcesPage(options: {
   sources: SourceConfig[];
-  lastJobRun: JobRunRecord | null;
+  siteStatus: SiteStatusSnapshot;
 }): string {
   const items = options.sources
     .map((source) => `
@@ -228,8 +541,62 @@ export function renderSourcesPage(options: {
     title: "Digest sources",
     heading: "Sources",
     content: `<section class="panel stack"><ul>${items}</ul></section>`,
-    lastJobRun: options.lastJobRun
+    siteStatus: options.siteStatus
   });
+}
+
+export function renderArticleReaderPage(options: {
+  item: ArticleListItem;
+  view: ArticleView;
+  returnTo: string;
+  siteStatus: SiteStatusSnapshot;
+  errorMessage?: string;
+}): string {
+  return renderLayout({
+    title: options.view === "digested" && options.item.summary
+      ? options.item.summary.title
+      : options.item.title,
+    heading: "Article Reader",
+    content: renderArticleReaderPanel(options),
+    siteStatus: options.siteStatus,
+    mainClass: "main--reader"
+  });
+}
+
+export function renderArticleReaderPanel(options: {
+  item: ArticleListItem;
+  view: ArticleView;
+  returnTo: string;
+  errorMessage?: string;
+}): string {
+  const title = options.view === "digested" && options.item.summary
+    ? options.item.summary.title
+    : options.item.title;
+  const backHref = options.returnTo || "/articles";
+  return `
+    <article id="reader-panel-${options.item.id}" class="panel reader-panel">
+      <div class="reader-toolbar">
+        <a class="text-link" href="${escapeHtml(backHref)}">Back to articles</a>
+        <div class="reader-toolbar__actions">
+          ${renderReaderModeSwitch(options.item, options.view, options.returnTo)}
+          ${renderReaderToggleButton(options.item, options.view, options.returnTo)}
+        </div>
+      </div>
+      <div class="reader-meta">
+        <span class="source-name">${escapeHtml(options.item.sourceName)}</span>
+        <span class="muted">${escapeHtml(formatReadableTimestamp(options.item.publishedAt))}</span>
+        ${renderDigestBadge(options.item.latestDigestDate)}
+      </div>
+      <div class="stack-tight">
+        <p class="eyebrow">${options.view === "digested" && options.item.summary ? "Digest view" : "Raw article"}</p>
+        <h2 class="reader-heading">
+          <a class="reader-heading__link" href="${escapeHtml(options.item.sourceUrl)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a>
+        </h2>
+      </div>
+      ${renderReaderCopy(options.item, options.view)}
+      ${options.errorMessage ? `<p class="status-message">${escapeHtml(options.errorMessage)}</p>` : ""}
+    </article>
+  `;
 }
 
 export function renderDigestStatusPartial(message: string): string {

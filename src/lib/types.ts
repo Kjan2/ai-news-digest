@@ -1,5 +1,10 @@
 export type SourceCategory = "industry" | "research";
 export type ExtractMode = "feed-only" | "feed-first";
+export type ArticleLayout = "tiles" | "rows";
+export type ArticleSummaryFilter = "all" | "digested" | "raw";
+export type ArticleInclusionFilter = "all" | "latest_digest" | "not_in_latest_digest";
+export type JobType = "fetch" | "digest";
+export type JobRunSourceStatus = "success" | "empty" | "error";
 
 export interface SourceConfig {
   id: string;
@@ -38,6 +43,27 @@ export interface ArticleSummaryRecord extends SummarizedCluster {
 
 export interface ArticleListItem extends StoredRawItem {
   summary: ArticleSummaryRecord | null;
+  includedInLatestDigest: boolean;
+  latestDigestDate: string | null;
+}
+
+export interface ArticleQuery {
+  q: string;
+  source: string | null;
+  excludeArxiv: boolean;
+  excludedSources: string[];
+  category: SourceCategory | "all";
+  summary: ArticleSummaryFilter;
+  included: ArticleInclusionFilter;
+  layout: ArticleLayout;
+  path: string;
+  limit: number;
+}
+
+export interface ArticleListResult {
+  items: ArticleListItem[];
+  totalCount: number;
+  visibleCount: number;
 }
 
 export interface ClusterSourceLink {
@@ -88,6 +114,34 @@ export interface JobRunRecord {
   summary: string | null;
   errorText: string | null;
   createdCount: number;
+  jobType: JobType | null;
+}
+
+export interface JobRunSourceResultRecord {
+  jobRunId: number;
+  sourceId: string;
+  status: JobRunSourceStatus;
+  itemCount: number;
+  errorText: string | null;
+}
+
+export interface SourceFetchResult {
+  sourceId: string;
+  status: JobRunSourceStatus;
+  itemCount: number;
+  errorText: string | null;
+}
+
+export interface FeedFetchResult {
+  items: RawItem[];
+  sourceResults: SourceFetchResult[];
+}
+
+export interface SiteStatusSnapshot {
+  lastJobRun: JobRunRecord | null;
+  lastSuccessfulFetchAt: string | null;
+  lastSuccessfulDigestAt: string | null;
+  latestFetchWarning: string | null;
 }
 
 export interface RuntimeEnv {

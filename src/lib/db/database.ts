@@ -1,5 +1,30 @@
 import Database from "better-sqlite3";
 
+function hasColumn(db: Database.Database, table: string, column: string): boolean {
+  const rows = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+  return rows.some((row) => row.name === column);
+}
+
+function ensureColumn(db: Database.Database, table: string, column: string, definition: string): void {
+  if (!hasColumn(db, table, column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+function backfillJobTypes(db: Database.Database): void {
+  db.exec(`
+    UPDATE job_runs
+    SET job_type = 'fetch'
+    WHERE job_type IS NULL
+      AND status = 'fetched';
+
+    UPDATE job_runs
+    SET job_type = 'digest'
+    WHERE job_type IS NULL
+      AND status IN ('success', 'unchanged');
+  `);
+}
+
 export function openDatabase(filename: string): Database.Database {
   const db = new Database(filename);
   db.pragma("journal_mode = WAL");
@@ -95,7 +120,26 @@ export function openDatabase(filename: string): Database.Database {
       error_text TEXT,
       created_count INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE TABLE IF NOT EXISTS job_run_source_results (
+      job_run_id INTEGER NOT NULL REFERENCES job_runs(id) ON DELETE CASCADE,
+      source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+      status TEXT NOT NULL,
+      item_count INTEGER NOT NULL DEFAULT 0,
+      error_text TEXT,
+      PRIMARY KEY (job_run_id, source_id)
+    );
   `);
+
+  ensureColumn(db, "job_runs", "job_type", "TEXT");
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_job_runs_job_type_id
+    ON job_runs(job_type, id DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_job_run_source_results_job_run_id
+    ON job_run_source_results(job_run_id);
+  `);
+  backfillJobTypes(db);
 
   return db;
 }

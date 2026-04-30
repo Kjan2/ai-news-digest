@@ -1,12 +1,18 @@
 import type Database from "better-sqlite3";
 import type {
   ArticleListItem,
+  ArticleListResult,
+  ArticleQuery,
   ArticleSummaryRecord,
   DigestEntryRecord,
   DigestRecord,
   JobRunRecord,
+  JobRunSourceResultRecord,
+  JobType,
   RawItem,
+  SiteStatusSnapshot,
   SourceConfig,
+  SourceFetchResult,
   StoredRawItem,
   StoryCluster
 } from "../types.js";
@@ -17,6 +23,103 @@ interface DigestRow {
   revision: number;
   content_hash: string;
   created_at: string;
+}
+
+interface ArticleRow {
+  id: number;
+  source_id: string;
+  guid: string;
+  canonical_url: string;
+  source_url: string;
+  title: string;
+  published_at: string;
+  content_text: string;
+  source_name: string;
+  source_category: StoredRawItem["sourceCategory"];
+  created_at: string;
+  latest_digest_date: string | null;
+  summary_title: string | null;
+  summary_short_summary: string | null;
+  summary_long_summary: string | null;
+  summary_why_it_matters: string | null;
+  summary_tags_json: string | null;
+  summary_created_at: string | null;
+  summary_updated_at: string | null;
+}
+
+interface JobRunRow {
+  id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  summary: string | null;
+  error_text: string | null;
+  created_count: number;
+  job_type: JobType | null;
+}
+
+interface CountRow {
+  count: number;
+}
+
+const ARTICLE_ROWS_CTE = `
+  WITH latest_digest AS (
+    SELECT digest_date
+    FROM digests
+    ORDER BY digest_date DESC, revision DESC
+    LIMIT 1
+  ),
+  latest_digest_items AS (
+    SELECT DISTINCT
+      cluster_items.raw_item_id AS raw_item_id,
+      latest_digest.digest_date AS digest_date
+    FROM latest_digest
+    JOIN clusters ON clusters.digest_date = latest_digest.digest_date
+    JOIN cluster_items ON cluster_items.cluster_id = clusters.id
+  ),
+  article_rows AS (
+    SELECT
+      raw_items.id,
+      raw_items.source_id,
+      raw_items.guid,
+      raw_items.canonical_url,
+      raw_items.source_url,
+      raw_items.title,
+      raw_items.published_at,
+      raw_items.content_text,
+      raw_items.source_name,
+      raw_items.source_category,
+      raw_items.created_at,
+      latest_digest_items.digest_date AS latest_digest_date,
+      article_summaries.title AS summary_title,
+      article_summaries.short_summary AS summary_short_summary,
+      article_summaries.long_summary AS summary_long_summary,
+      article_summaries.why_it_matters AS summary_why_it_matters,
+      article_summaries.tags_json AS summary_tags_json,
+      article_summaries.created_at AS summary_created_at,
+      article_summaries.updated_at AS summary_updated_at
+    FROM raw_items
+    LEFT JOIN article_summaries ON article_summaries.raw_item_id = raw_items.id
+    LEFT JOIN latest_digest_items ON latest_digest_items.raw_item_id = raw_items.id
+  )
+`;
+
+const DEFAULT_EXCLUDED_SOURCE_IDS = ["arxiv-cs-ai", "arxiv-cs-lg"] as const;
+
+function defaultArticleQuery(overrides: Partial<ArticleQuery> = {}): ArticleQuery {
+  return {
+    q: "",
+    source: null,
+    excludeArxiv: true,
+    excludedSources: [],
+    category: "all",
+    summary: "all",
+    included: "all",
+    layout: "tiles",
+    path: "/articles",
+    limit: 0,
+    ...overrides
+  };
 }
 
 export class Repository {
@@ -44,26 +147,7 @@ export class Repository {
     };
   }
 
-  private mapArticleRow(row: {
-    id: number;
-    source_id: string;
-    guid: string;
-    canonical_url: string;
-    source_url: string;
-    title: string;
-    published_at: string;
-    content_text: string;
-    source_name: string;
-    source_category: StoredRawItem["sourceCategory"];
-    created_at: string;
-    summary_title: string | null;
-    summary_short_summary: string | null;
-    summary_long_summary: string | null;
-    summary_why_it_matters: string | null;
-    summary_tags_json: string | null;
-    summary_created_at: string | null;
-    summary_updated_at: string | null;
-  }): ArticleListItem {
+  private mapArticleRow(row: ArticleRow): ArticleListItem {
     return {
       id: row.id,
       sourceId: row.source_id,
@@ -76,18 +160,105 @@ export class Repository {
       sourceName: row.source_name,
       sourceCategory: row.source_category,
       createdAt: row.created_at,
-      summary: row.summary_title && row.summary_short_summary && row.summary_long_summary && row.summary_why_it_matters && row.summary_tags_json && row.summary_created_at && row.summary_updated_at
-        ? this.mapArticleSummary({
-            raw_item_id: row.id,
-            title: row.summary_title,
-            short_summary: row.summary_short_summary,
-            long_summary: row.summary_long_summary,
-            why_it_matters: row.summary_why_it_matters,
-            tags_json: row.summary_tags_json,
-            created_at: row.summary_created_at,
-            updated_at: row.summary_updated_at
-          })
-        : null
+      includedInLatestDigest: row.latest_digest_date !== null,
+      latestDigestDate: row.latest_digest_date,
+      summary:
+        row.summary_title &&
+        row.summary_short_summary &&
+        row.summary_long_summary &&
+        row.summary_why_it_matters &&
+        row.summary_tags_json &&
+        row.summary_created_at &&
+        row.summary_updated_at
+          ? this.mapArticleSummary({
+              raw_item_id: row.id,
+              title: row.summary_title,
+              short_summary: row.summary_short_summary,
+              long_summary: row.summary_long_summary,
+              why_it_matters: row.summary_why_it_matters,
+              tags_json: row.summary_tags_json,
+              created_at: row.summary_created_at,
+              updated_at: row.summary_updated_at
+            })
+          : null
+    };
+  }
+
+  private mapJobRunRow(row: JobRunRow): JobRunRecord {
+    return {
+      id: row.id,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+      status: row.status,
+      summary: row.summary,
+      errorText: row.error_text,
+      createdCount: row.created_count,
+      jobType: row.job_type
+    };
+  }
+
+  private buildArticleFilter(query: ArticleQuery): {
+    params: Record<string, string | number>;
+    whereSql: string;
+  } {
+    const params: Record<string, string | number> = {};
+    const clauses: string[] = [];
+    const excludedSourceIds = [
+      ...(query.excludeArxiv ? DEFAULT_EXCLUDED_SOURCE_IDS : []),
+      ...query.excludedSources
+    ].filter((sourceId, index, sourceIds) => sourceId !== query.source && sourceIds.indexOf(sourceId) === index);
+
+    if (query.q.trim()) {
+      params.search = `%${query.q.trim().toLowerCase()}%`;
+      clauses.push(`
+        (
+          lower(title) LIKE @search OR
+          lower(content_text) LIKE @search OR
+          lower(COALESCE(summary_title, '')) LIKE @search OR
+          lower(COALESCE(summary_short_summary, '')) LIKE @search OR
+          lower(COALESCE(summary_long_summary, '')) LIKE @search OR
+          lower(COALESCE(summary_why_it_matters, '')) LIKE @search
+        )
+      `);
+    }
+
+    if (query.source) {
+      params.source = query.source;
+      clauses.push("source_id = @source");
+    }
+
+    if (excludedSourceIds.length > 0) {
+      const placeholders = excludedSourceIds.map((_, index) => `@excludedSource${index}`);
+      for (const [index, sourceId] of excludedSourceIds.entries()) {
+        params[`excludedSource${index}`] = sourceId;
+      }
+      clauses.push(`source_id NOT IN (${placeholders.join(", ")})`);
+    }
+
+    if (query.category !== "all") {
+      params.category = query.category;
+      clauses.push("source_category = @category");
+    }
+
+    if (query.summary === "digested") {
+      clauses.push("summary_title IS NOT NULL");
+    }
+
+    if (query.summary === "raw") {
+      clauses.push("summary_title IS NULL");
+    }
+
+    if (query.included === "latest_digest") {
+      clauses.push("latest_digest_date IS NOT NULL");
+    }
+
+    if (query.included === "not_in_latest_digest") {
+      clauses.push("latest_digest_date IS NULL");
+    }
+
+    return {
+      params,
+      whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""
     };
   }
 
@@ -124,10 +295,10 @@ export class Repository {
     transaction(sources);
   }
 
-  createJobRun(startedAt: string): number {
+  createJobRun(startedAt: string, jobType: JobType): number {
     const result = this.db
-      .prepare("INSERT INTO job_runs (started_at, status) VALUES (?, ?)")
-      .run(startedAt, "running");
+      .prepare("INSERT INTO job_runs (started_at, status, job_type) VALUES (?, ?, ?)")
+      .run(startedAt, "running", jobType);
 
     return Number(result.lastInsertRowid);
   }
@@ -140,6 +311,37 @@ export class Repository {
         WHERE id = ?
       `)
       .run(new Date().toISOString(), status, summary, errorText ?? null, createdCount, jobRunId);
+  }
+
+  saveJobRunSourceResults(jobRunId: number, sourceResults: SourceFetchResult[]): void {
+    if (sourceResults.length === 0) {
+      return;
+    }
+
+    const statement = this.db.prepare(`
+      INSERT INTO job_run_source_results (
+        job_run_id, source_id, status, item_count, error_text
+      )
+      VALUES (@jobRunId, @sourceId, @status, @itemCount, @errorText)
+      ON CONFLICT(job_run_id, source_id) DO UPDATE SET
+        status = excluded.status,
+        item_count = excluded.item_count,
+        error_text = excluded.error_text
+    `);
+
+    const transaction = this.db.transaction((rows: SourceFetchResult[]) => {
+      for (const result of rows) {
+        statement.run({
+          jobRunId,
+          sourceId: result.sourceId,
+          status: result.status,
+          itemCount: result.itemCount,
+          errorText: result.errorText
+        });
+      }
+    });
+
+    transaction(sourceResults);
   }
 
   markRunningJobsAsInterrupted(): void {
@@ -379,107 +581,61 @@ export class Repository {
     }));
   }
 
-  listRecentRawItems(limit = 100): ArticleListItem[] {
+  listArticles(queryOverrides: Partial<ArticleQuery> = {}): ArticleListResult {
+    const query = defaultArticleQuery(queryOverrides);
+    const { params, whereSql } = this.buildArticleFilter(query);
+    const limitSql = query.limit > 0 ? "LIMIT @limit" : "";
+    const selectParams = query.limit > 0 ? { ...params, limit: query.limit } : params;
+
+    const total = this.db
+      .prepare(`
+        ${ARTICLE_ROWS_CTE}
+        SELECT COUNT(*) AS count
+        FROM article_rows
+      `)
+      .get() as CountRow | undefined;
+    const visible = this.db
+      .prepare(`
+        ${ARTICLE_ROWS_CTE}
+        SELECT COUNT(*) AS count
+        FROM article_rows
+        ${whereSql}
+      `)
+      .get(params) as CountRow | undefined;
     const rows = this.db
       .prepare(`
-        SELECT
-          raw_items.id,
-          raw_items.source_id,
-          raw_items.guid,
-          raw_items.canonical_url,
-          raw_items.source_url,
-          raw_items.title,
-          raw_items.published_at,
-          raw_items.content_text,
-          raw_items.source_name,
-          raw_items.source_category,
-          raw_items.created_at,
-          article_summaries.title AS summary_title,
-          article_summaries.short_summary AS summary_short_summary,
-          article_summaries.long_summary AS summary_long_summary,
-          article_summaries.why_it_matters AS summary_why_it_matters,
-          article_summaries.tags_json AS summary_tags_json,
-          article_summaries.created_at AS summary_created_at,
-          article_summaries.updated_at AS summary_updated_at
-        FROM raw_items
-        LEFT JOIN article_summaries ON article_summaries.raw_item_id = raw_items.id
+        ${ARTICLE_ROWS_CTE}
+        SELECT *
+        FROM article_rows
+        ${whereSql}
         ORDER BY published_at DESC
-        LIMIT ?
+        ${limitSql}
       `)
-      .all(limit) as Array<{
-        id: number;
-        source_id: string;
-        guid: string;
-        canonical_url: string;
-        source_url: string;
-        title: string;
-        published_at: string;
-        content_text: string;
-        source_name: string;
-        source_category: StoredRawItem["sourceCategory"];
-        created_at: string;
-        summary_title: string | null;
-        summary_short_summary: string | null;
-        summary_long_summary: string | null;
-        summary_why_it_matters: string | null;
-        summary_tags_json: string | null;
-        summary_created_at: string | null;
-        summary_updated_at: string | null;
-      }>;
+      .all(selectParams) as ArticleRow[];
 
-    return rows.map((row) => this.mapArticleRow(row));
+    return {
+      items: rows.map((row) => this.mapArticleRow(row)),
+      totalCount: total?.count ?? 0,
+      visibleCount: visible?.count ?? 0
+    };
+  }
+
+  listRecentRawItems(limit = 100): ArticleListItem[] {
+    return this.listArticles({ limit }).items;
   }
 
   getArticleListItemById(id: number): ArticleListItem | null {
-    const row = this.db
+    const rows = this.db
       .prepare(`
-        SELECT
-          raw_items.id,
-          raw_items.source_id,
-          raw_items.guid,
-          raw_items.canonical_url,
-          raw_items.source_url,
-          raw_items.title,
-          raw_items.published_at,
-          raw_items.content_text,
-          raw_items.source_name,
-          raw_items.source_category,
-          raw_items.created_at,
-          article_summaries.title AS summary_title,
-          article_summaries.short_summary AS summary_short_summary,
-          article_summaries.long_summary AS summary_long_summary,
-          article_summaries.why_it_matters AS summary_why_it_matters,
-          article_summaries.tags_json AS summary_tags_json,
-          article_summaries.created_at AS summary_created_at,
-          article_summaries.updated_at AS summary_updated_at
-        FROM raw_items
-        LEFT JOIN article_summaries ON article_summaries.raw_item_id = raw_items.id
-        WHERE raw_items.id = ?
+        ${ARTICLE_ROWS_CTE}
+        SELECT *
+        FROM article_rows
+        WHERE id = ?
+        LIMIT 1
       `)
-      .get(id) as
-      | {
-          id: number;
-          source_id: string;
-          guid: string;
-          canonical_url: string;
-          source_url: string;
-          title: string;
-          published_at: string;
-          content_text: string;
-          source_name: string;
-          source_category: StoredRawItem["sourceCategory"];
-          created_at: string;
-          summary_title: string | null;
-          summary_short_summary: string | null;
-          summary_long_summary: string | null;
-          summary_why_it_matters: string | null;
-          summary_tags_json: string | null;
-          summary_created_at: string | null;
-          summary_updated_at: string | null;
-        }
-      | undefined;
+      .all(id) as ArticleRow[];
 
-    return row ? this.mapArticleRow(row) : null;
+    return rows[0] ? this.mapArticleRow(rows[0]) : null;
   }
 
   getRawItemById(id: number): StoredRawItem | null {
@@ -560,36 +716,102 @@ export class Repository {
   getLastJobRun(): JobRunRecord | null {
     const row = this.db
       .prepare(`
-        SELECT id, started_at, finished_at, status, summary, error_text, created_count
+        SELECT id, started_at, finished_at, status, summary, error_text, created_count, job_type
         FROM job_runs
         ORDER BY id DESC
         LIMIT 1
       `)
-      .get() as
-      | {
-          id: number;
-          started_at: string;
-          finished_at: string | null;
-          status: string;
-          summary: string | null;
-          error_text: string | null;
-          created_count: number;
-        }
-      | undefined;
+      .get() as JobRunRow | undefined;
 
-    if (!row) {
-      return null;
+    return row ? this.mapJobRunRow(row) : null;
+  }
+
+  getSiteStatus(): SiteStatusSnapshot {
+    const lastJobRun = this.getLastJobRun();
+    const lastSuccessfulFetch = this.db
+      .prepare(`
+        SELECT finished_at
+        FROM job_runs
+        WHERE job_type = 'fetch'
+          AND status = 'fetched'
+          AND finished_at IS NOT NULL
+        ORDER BY id DESC
+        LIMIT 1
+      `)
+      .get() as { finished_at: string } | undefined;
+    const lastSuccessfulDigest = this.db
+      .prepare(`
+        SELECT finished_at
+        FROM job_runs
+        WHERE job_type = 'digest'
+          AND status IN ('success', 'unchanged')
+          AND finished_at IS NOT NULL
+        ORDER BY id DESC
+        LIMIT 1
+      `)
+      .get() as { finished_at: string } | undefined;
+    const latestFetch = this.db
+      .prepare(`
+        SELECT id, started_at, finished_at, status, summary, error_text, created_count, job_type
+        FROM job_runs
+        WHERE job_type = 'fetch'
+        ORDER BY id DESC
+        LIMIT 1
+      `)
+      .get() as JobRunRow | undefined;
+
+    let latestFetchWarning: string | null = null;
+    if (latestFetch) {
+      const errorCountRow = this.db
+        .prepare(`
+          SELECT COUNT(*) AS count
+          FROM job_run_source_results
+          WHERE job_run_id = ?
+            AND status = 'error'
+        `)
+        .get(latestFetch.id) as CountRow | undefined;
+      const errorCount = errorCountRow?.count ?? 0;
+
+      if (latestFetch.status === "error") {
+        latestFetchWarning = "Latest fetch failed. Check the source list and server logs.";
+      } else if (latestFetch.created_count === 0) {
+        latestFetchWarning = "Latest fetch produced zero accepted articles.";
+      } else if (errorCount > 0) {
+        latestFetchWarning = `Latest fetch completed with ${errorCount} source failure${errorCount === 1 ? "" : "s"}.`;
+      }
     }
 
     return {
-      id: row.id,
-      startedAt: row.started_at,
-      finishedAt: row.finished_at,
-      status: row.status,
-      summary: row.summary,
-      errorText: row.error_text,
-      createdCount: row.created_count
+      lastJobRun,
+      lastSuccessfulFetchAt: lastSuccessfulFetch?.finished_at ?? null,
+      lastSuccessfulDigestAt: lastSuccessfulDigest?.finished_at ?? null,
+      latestFetchWarning
     };
+  }
+
+  listSourceResultsForJobRun(jobRunId: number): JobRunSourceResultRecord[] {
+    const rows = this.db
+      .prepare(`
+        SELECT job_run_id, source_id, status, item_count, error_text
+        FROM job_run_source_results
+        WHERE job_run_id = ?
+        ORDER BY source_id ASC
+      `)
+      .all(jobRunId) as Array<{
+        job_run_id: number;
+        source_id: string;
+        status: JobRunSourceResultRecord["status"];
+        item_count: number;
+        error_text: string | null;
+      }>;
+
+    return rows.map((row) => ({
+      jobRunId: row.job_run_id,
+      sourceId: row.source_id,
+      status: row.status,
+      itemCount: row.item_count,
+      errorText: row.error_text
+    }));
   }
 
   private mapDigest(row: DigestRow): DigestRecord {

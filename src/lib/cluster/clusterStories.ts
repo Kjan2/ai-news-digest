@@ -52,12 +52,11 @@ export function selectTopDigestClusters(
   sourceConfigs: SourceConfig[],
   limit: number
 ): StoryCluster[] {
-  if (clusters.length <= limit) {
-    return clusters;
-  }
-
   const sourceMap = new Map(sourceConfigs.map((source) => [source.id, source]));
   const digestGroupLimits = getDigestGroupLimits(sourceConfigs);
+  if (clusters.length <= limit && digestGroupLimits.size === 0) {
+    return clusters;
+  }
   if (digestGroupLimits.size === 0) {
     return clusters.slice(0, limit);
   }

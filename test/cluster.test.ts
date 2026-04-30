@@ -97,3 +97,19 @@ test("selectTopDigestClusters refills with capped groups when diversity is unava
     ["arxiv-1", "arxiv-2", "arxiv-3"]
   );
 });
+
+test("selectTopDigestClusters still enforces group caps when cluster count equals the digest size", () => {
+  const clusters = [
+    createCluster("arxiv-cs-ai", "arxiv-1", 15),
+    createCluster("arxiv-cs-lg", "arxiv-2", 14),
+    createCluster("arxiv-cs-ai", "arxiv-3", 13),
+    createCluster("openai-news", "openai-1", 12)
+  ];
+
+  const selected = selectTopDigestClusters(clusters, sourceConfigs, 4);
+
+  assert.deepEqual(
+    selected.map((cluster) => cluster.title),
+    ["arxiv-1", "arxiv-2", "openai-1", "arxiv-3"]
+  );
+});

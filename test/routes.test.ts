@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createApp } from "../src/routes/app.js";
 import { createRuntime } from "../src/lib/runtime.js";
-import type { DigestEntryRecord, RawItem } from "../src/lib/types.js";
+import type { DigestEntryRecord, RawItem, StoryCluster } from "../src/lib/types.js";
 
 function createTestRuntime(llmOverrides: {
   llmBaseUrl?: string | null;
@@ -27,6 +27,71 @@ function createTestRuntime(llmOverrides: {
     runtime,
     cleanup: () => rmSync(tempDir, { recursive: true, force: true })
   };
+}
+
+function createRawItem(overrides: Partial<RawItem> & Pick<RawItem, "canonicalUrl" | "sourceUrl" | "title">): RawItem {
+  const {
+    canonicalUrl,
+    sourceUrl,
+    title,
+    sourceId,
+    sourceName,
+    sourceCategory,
+    publishedAt,
+    contentText,
+    ...rest
+  } = overrides;
+
+  return {
+    ...rest,
+    sourceId: sourceId ?? "openai-news",
+    sourceName: sourceName ?? "OpenAI News",
+    sourceCategory: sourceCategory ?? "industry",
+    guid: canonicalUrl,
+    canonicalUrl,
+    sourceUrl,
+    title,
+    publishedAt: publishedAt ?? "2026-04-29T10:00:00.000Z",
+    contentText: contentText ?? "Default article body with enough words to render previews and summaries."
+  };
+}
+
+function addLatestDigestMembership(runtime: ReturnType<typeof createRuntime>, item: RawItem, digestDate = "2026-04-29"): void {
+  const ids = runtime.repo.recordRawItems([item]);
+  const cluster: StoryCluster = {
+    key: `cluster:${item.canonicalUrl}`,
+    title: item.title,
+    canonicalUrl: item.canonicalUrl,
+    category: item.sourceCategory,
+    score: 10,
+    publishedAt: item.publishedAt,
+    items: [item],
+    sourceLinks: [
+      {
+        sourceId: item.sourceId,
+        sourceName: item.sourceName,
+        url: item.sourceUrl
+      }
+    ]
+  };
+
+  runtime.repo.replaceClusters(digestDate, [cluster], ids);
+  runtime.repo.saveDigest(
+    digestDate,
+    [
+      {
+        rank: 1,
+        title: item.title,
+        shortSummary: "Digest entry short summary that satisfies the stored digest expectations.",
+        longSummary: "Digest entry long summary with enough detail to keep the digest record valid for route tests.",
+        whyItMatters: "Digest entry why-it-matters text that is long enough for the stored digest entry.",
+        tags: [item.sourceCategory],
+        canonicalUrl: item.canonicalUrl,
+        sourceLinks: cluster.sourceLinks
+      }
+    ],
+    `digest:${digestDate}:${item.canonicalUrl}`
+  );
 }
 
 test("health route returns status", async () => {
@@ -53,6 +118,37 @@ test("home page renders the article stream", async () => {
     assert.equal(response.status, 200);
     assert.match(html, /All Articles/);
     assert.match(html, />Fetch</);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("articles page supports the horizontal row layout", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/articles?layout=rows");
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /article-grid--rows/);
+    assert.match(html, /Horizontal/);
+    assert.match(html, /<main class="main--wide">/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("articles page defaults to the wide tile layout", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/articles");
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /article-grid--tiles/);
+    assert.match(html, /<main class="main--wide">/);
   } finally {
     runtime.db.close();
     cleanup();
@@ -143,6 +239,343 @@ test("articles api returns stored raw items", async () => {
     assert.equal(response.status, 200);
     const payload = await response.json() as Array<{ title: string }>;
     assert.equal(payload[0]?.title, "A stored article");
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("articles api excludes arxiv sources by default and can include them on request", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.recordRawItems([
+      createRawItem({
+        canonicalUrl: "https://example.com/non-arxiv",
+        sourceUrl: "https://example.com/non-arxiv",
+        title: "Platform launch article"
+      }),
+      createRawItem({
+        canonicalUrl: "https://example.com/arxiv-paper",
+        sourceUrl: "https://example.com/arxiv-paper",
+        title: "Arxiv paper article",
+        sourceId: "arxiv-cs-ai",
+        sourceName: "arXiv cs.AI",
+        sourceCategory: "research"
+      })
+    ]);
+
+    const app = createApp(runtime);
+
+    const defaultResponse = await app.request("http://localhost/api/articles");
+    assert.equal(defaultResponse.status, 200);
+    const defaultPayload = await defaultResponse.json() as Array<{ title: string }>;
+    assert.deepEqual(defaultPayload.map((item) => item.title), ["Platform launch article"]);
+
+    const includeArxivResponse = await app.request("http://localhost/api/articles?excludeArxiv=0");
+    assert.equal(includeArxivResponse.status, 200);
+    const includeArxivPayload = await includeArxivResponse.json() as Array<{ title: string }>;
+    assert.deepEqual(
+      includeArxivPayload.map((item) => item.title).sort(),
+      ["Arxiv paper article", "Platform launch article"]
+    );
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("articles api applies summary and latest-digest filters", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const includedItem = createRawItem({
+      canonicalUrl: "https://example.com/article-filtered",
+      sourceUrl: "https://example.com/article-filtered",
+      title: "Included filtered article",
+      contentText: "Included filtered article explains a release that belongs in the latest digest."
+    });
+    const excludedItem = createRawItem({
+      canonicalUrl: "https://example.com/article-other",
+      sourceUrl: "https://example.com/article-other",
+      title: "Other article",
+      contentText: "Other article stays outside the latest digest."
+    });
+
+    runtime.repo.recordRawItems([includedItem, excludedItem]);
+    const stored = runtime.repo.listRecentRawItems();
+    const includedStored = stored.find((item) => item.canonicalUrl === includedItem.canonicalUrl);
+    assert.ok(includedStored);
+    runtime.repo.saveArticleSummary(includedStored.id, {
+      title: includedStored.title,
+      shortSummary: "Stored summary for the included article.",
+      longSummary: "Stored long summary for the included article with enough detail for the API test case.",
+      whyItMatters: "This included article matters for the API filter test.",
+      tags: ["industry"]
+    });
+    addLatestDigestMembership(runtime, includedItem);
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/api/articles?summary=digested&included=latest_digest");
+    assert.equal(response.status, 200);
+    const payload = await response.json() as Array<{ title: string; includedInLatestDigest: boolean }>;
+    assert.equal(payload.length, 1);
+    assert.equal(payload[0]?.title, "Included filtered article");
+    assert.equal(payload[0]?.includedInLatestDigest, true);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("articles api can exclude additional sources", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.recordRawItems([
+      createRawItem({
+        canonicalUrl: "https://example.com/openai-story",
+        sourceUrl: "https://example.com/openai-story",
+        title: "OpenAI story",
+        sourceId: "openai-news",
+        sourceName: "OpenAI News",
+        sourceCategory: "industry"
+      }),
+      createRawItem({
+        canonicalUrl: "https://example.com/deepmind-story",
+        sourceUrl: "https://example.com/deepmind-story",
+        title: "DeepMind story",
+        sourceId: "deepmind-news",
+        sourceName: "Google DeepMind",
+        sourceCategory: "industry"
+      })
+    ]);
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/api/articles?excludeSource=openai-news");
+    assert.equal(response.status, 200);
+    const payload = await response.json() as Array<{ title: string }>;
+    assert.deepEqual(payload.map((item) => item.title), ["DeepMind story"]);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("articles page preserves filters, shows digest membership, and links to the internal reader", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const includedItem = createRawItem({
+      canonicalUrl: "https://example.com/alpha",
+      sourceUrl: "https://example.com/alpha",
+      title: "Alpha release"
+    });
+    const otherItem = createRawItem({
+      canonicalUrl: "https://example.com/beta",
+      sourceUrl: "https://example.com/beta",
+      title: "Beta research note",
+      sourceId: "microsoft-research-blog",
+      sourceName: "Microsoft Research Blog",
+      sourceCategory: "research"
+    });
+
+    runtime.repo.recordRawItems([includedItem, otherItem]);
+    const stored = runtime.repo.listRecentRawItems();
+    const includedStored = stored.find((item) => item.canonicalUrl === includedItem.canonicalUrl);
+    assert.ok(includedStored);
+    runtime.repo.saveArticleSummary(includedStored.id, {
+      title: "Alpha release summary",
+      shortSummary: "Alpha release summary highlights the developer rollout details.",
+      longSummary: "Alpha release summary expands on rollout timing, migration work, and operational changes for teams.",
+      whyItMatters: "Alpha release affects developer rollout planning.",
+      tags: ["industry"]
+    });
+    addLatestDigestMembership(runtime, includedItem);
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/articles?q=Alpha&summary=digested&included=latest_digest");
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Showing 1/);
+    assert.match(html, /In digest 2026-04-29/);
+    assert.match(html, /aria-label="Read in reader"/);
+    assert.match(html, /returnTo=%2Farticles%3Fq%3DAlpha%26summary%3Ddigested%26included%3Dlatest_digest/);
+    assert.doesNotMatch(html, /Open original/);
+    assert.doesNotMatch(html, /Beta research note/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("article reader defaults to digest view and preserves the return path", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const rawItem = createRawItem({
+      canonicalUrl: "https://example.com/reader-digest",
+      sourceUrl: "https://example.com/reader-digest",
+      title: "Reader digest article",
+      contentText: "Reader digest article explains a release and the wider rollout context for teams adopting the change."
+    });
+    runtime.repo.recordRawItems([rawItem]);
+    const item = runtime.repo.listRecentRawItems(1)[0];
+    assert.ok(item);
+    runtime.repo.saveArticleSummary(item.id, {
+      title: "Reader digest summary",
+      shortSummary: "Reader digest summary explains the release in a tighter form.",
+      longSummary: "Reader digest long summary expands on the rollout, migration work, and operational planning teams should expect.",
+      whyItMatters: "This reader summary matters for teams planning their adoption work.",
+      tags: ["industry"]
+    });
+
+    const app = createApp(runtime);
+    const response = await app.request(`http://localhost/articles/${item.id}?returnTo=/articles%3Fq%3DReader`);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Article Reader/);
+    assert.match(html, /Digest view/);
+    assert.match(html, /Back to articles/);
+    assert.match(html, /href="\/articles\?q=Reader"/);
+    assert.match(html, /hx-post="\/articles\/\d+\/reader-toggle"/);
+    assert.match(html, /class="reader-heading__link" href="https:\/\/example\.com\/reader-digest"/);
+    assert.match(html, /Reader digest summary/);
+    assert.doesNotMatch(html, /Open original/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("article reader falls back to raw view when no summary exists", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.recordRawItems([
+      createRawItem({
+        canonicalUrl: "https://example.com/reader-raw",
+        sourceUrl: "https://example.com/reader-raw",
+        title: "Reader raw article",
+        contentText: "Reader raw article explains one thing. It adds more context for readers who need the longer text. It finishes with a clear operational takeaway."
+      })
+    ]);
+    const item = runtime.repo.listRecentRawItems(1)[0];
+    assert.ok(item);
+
+    const app = createApp(runtime);
+    const response = await app.request(`http://localhost/articles/${item.id}?view=digested&returnTo=/articles`);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Raw article/);
+    assert.match(html, /Reader raw article explains one thing\./);
+    assert.match(html, /Digest view will appear after a summary is generated\./);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("reader toggle digests a raw article inside the reader", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.recordRawItems([
+      createRawItem({
+        canonicalUrl: "https://example.com/reader-toggle",
+        sourceUrl: "https://example.com/reader-toggle",
+        title: "Reader toggle article",
+        contentText:
+          "Reader toggle article explains a new platform launch and why it matters for developers building AI integrations."
+      })
+    ]);
+    const item = runtime.repo.listRecentRawItems(1)[0];
+    assert.ok(item);
+
+    const form = new FormData();
+    form.set("view", "digested");
+    form.set("returnTo", "/articles?q=Reader");
+
+    const app = createApp(runtime);
+    const response = await app.request(`http://localhost/articles/${item.id}/reader-toggle`, {
+      method: "POST",
+      body: form
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("HX-Push-Url"), `/articles/${item.id}?view=digested&returnTo=%2Farticles%3Fq%3DReader`);
+
+    const html = await response.text();
+    assert.match(html, /Digest view/);
+    assert.match(html, /Reader toggle article/);
+    assert.match(html, /why it matters for developers building ai integrations/i);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("digest page renders supporting source links", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.saveDigest(
+      "2026-04-29",
+      [
+        {
+          rank: 1,
+          title: "Digest with sources",
+          shortSummary: "Short summary with enough text to satisfy digest rendering.",
+          longSummary: "Long summary with enough detail to satisfy digest rendering and source-link coverage.",
+          whyItMatters: "Why it matters text for digest source-link coverage.",
+          tags: ["industry"],
+          canonicalUrl: "https://example.com/digest-source",
+          sourceLinks: [
+            {
+              sourceId: "openai-news",
+              sourceName: "OpenAI News",
+              url: "https://example.com/digest-source"
+            },
+            {
+              sourceId: "deepmind-news",
+              sourceName: "Google DeepMind",
+              url: "https://example.com/digest-source-2"
+            }
+          ]
+        }
+      ],
+      "digest-source-hash"
+    );
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/digests");
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Sources/);
+    assert.match(html, /OpenAI News/);
+    assert.match(html, /Google DeepMind/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("status strip warns when the latest fetch had source failures", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const jobRunId = runtime.repo.createJobRun("2026-04-29T10:00:00.000Z", "fetch");
+    runtime.repo.saveJobRunSourceResults(jobRunId, [
+      {
+        sourceId: "openai-news",
+        status: "success",
+        itemCount: 3,
+        errorText: null
+      },
+      {
+        sourceId: "deepmind-news",
+        status: "error",
+        itemCount: 0,
+        errorText: "Source timed out"
+      }
+    ]);
+    runtime.repo.finishJobRun(jobRunId, "fetched", "Fetched 3 raw articles from 2 sources.", 3);
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/articles");
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Latest fetch completed with 1 source failure\./);
   } finally {
     runtime.db.close();
     cleanup();

@@ -3,7 +3,7 @@ import { clusterStories, selectTopDigestClusters } from "../lib/cluster/clusterS
 import { fetchFeedItems } from "../lib/feeds/fetchFeeds.js";
 import { summarizeCluster } from "../lib/summarizer/openaiCompatible.js";
 import { sendTelegramDigest } from "../lib/telegram/sendDigest.js";
-import type { DigestEntryRecord, PipelineResult, RawItem, RawRefreshResult } from "../lib/types.js";
+import type { DigestEntryRecord, FeedFetchResult, PipelineResult, RawItem, RawRefreshResult } from "../lib/types.js";
 import { withJobLock } from "../lib/utils/lock.js";
 import { formatDigestDate } from "../lib/utils/time.js";
 import { hashContent } from "../lib/utils/text.js";
@@ -24,18 +24,22 @@ async function backupDatabase(runtime: RuntimeContext, digestDate: string): Prom
   await runtime.db.backup(target).catch(() => undefined);
 }
 
-async function collectFreshRawItems(runtime: RuntimeContext): Promise<RawItem[]> {
-  const fetchedItems = await fetchFeedItems(runtime.sources);
-  return dedupeItems(fetchedItems);
+async function collectFreshRawItems(runtime: RuntimeContext): Promise<FeedFetchResult> {
+  const fetched = await fetchFeedItems(runtime.sources);
+  return {
+    items: dedupeItems(fetched.items),
+    sourceResults: fetched.sourceResults
+  };
 }
 
 export async function refreshRawItems(runtime: RuntimeContext): Promise<RawRefreshResult> {
   return withJobLock(runtime.env.lockPath, async () => {
     runtime.repo.markRunningJobsAsInterrupted();
-    const jobRunId = runtime.repo.createJobRun(new Date().toISOString());
+    const jobRunId = runtime.repo.createJobRun(new Date().toISOString(), "fetch");
 
     try {
-      const uniqueItems = await collectFreshRawItems(runtime);
+      const { items: uniqueItems, sourceResults } = await collectFreshRawItems(runtime);
+      runtime.repo.saveJobRunSourceResults(jobRunId, sourceResults);
       if (uniqueItems.length === 0) {
         const message = "No raw articles were fetched from the current source list.";
         runtime.repo.finishJobRun(jobRunId, "no_items", message, 0);
@@ -61,10 +65,11 @@ export async function runDigestPipeline(runtime: RuntimeContext): Promise<Pipeli
   return withJobLock(runtime.env.lockPath, async () => {
     const digestDate = formatDigestDate(new Date(), runtime.env.digestTimezone);
     runtime.repo.markRunningJobsAsInterrupted();
-    const jobRunId = runtime.repo.createJobRun(new Date().toISOString());
+    const jobRunId = runtime.repo.createJobRun(new Date().toISOString(), "digest");
 
     try {
-      const uniqueItems = await collectFreshRawItems(runtime);
+      const { items: uniqueItems, sourceResults } = await collectFreshRawItems(runtime);
+      runtime.repo.saveJobRunSourceResults(jobRunId, sourceResults);
 
       if (uniqueItems.length === 0) {
         const message = "No feed items were fetched from the curated source set.";

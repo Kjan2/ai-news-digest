@@ -1,7 +1,7 @@
 import Parser from "rss-parser";
 import { JSDOM, VirtualConsole } from "jsdom";
 import { Readability } from "@mozilla/readability";
-import type { RawItem, SourceConfig } from "../types.js";
+import type { FeedFetchResult, RawItem, SourceConfig, SourceFetchResult } from "../types.js";
 import {
   canonicalizeUrl,
   cleanArticleText,
@@ -147,16 +147,39 @@ async function fetchSourceItems(source: SourceConfig): Promise<RawItem[]> {
   return items;
 }
 
-export async function fetchFeedItems(sources: SourceConfig[]): Promise<RawItem[]> {
+export async function fetchFeedItems(sources: SourceConfig[]): Promise<FeedFetchResult> {
   const enabledSources = sources.filter((source) => source.enabled);
   const settled = await Promise.allSettled(enabledSources.map((source) => fetchSourceItems(source)));
   const items: RawItem[] = [];
+  const sourceResults: SourceFetchResult[] = [];
 
-  for (const result of settled) {
+  for (const [index, result] of settled.entries()) {
+    const source = enabledSources[index];
+    if (!source) {
+      continue;
+    }
+
     if (result.status === "fulfilled") {
       items.push(...result.value);
+      sourceResults.push({
+        sourceId: source.id,
+        status: result.value.length > 0 ? "success" : "empty",
+        itemCount: result.value.length,
+        errorText: null
+      });
+      continue;
     }
+
+    sourceResults.push({
+      sourceId: source.id,
+      status: "error",
+      itemCount: 0,
+      errorText: result.reason instanceof Error ? result.reason.message : "Unknown feed fetch failure"
+    });
   }
 
-  return items;
+  return {
+    items,
+    sourceResults
+  };
 }
