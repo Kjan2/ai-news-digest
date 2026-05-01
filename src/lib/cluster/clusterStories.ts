@@ -1,5 +1,5 @@
 import type { RawItem, SourceConfig, StoryCluster } from "../types.js";
-import { hashContent, normalizeTitle, tokenJaccardSimilarity } from "../utils/text.js";
+import { cleanArticleText, hashContent, normalizeTitle, splitIntoSentences, tokenJaccardSimilarity } from "../utils/text.js";
 
 const CLUSTER_SIMILARITY_THRESHOLD = 0.55;
 
@@ -10,7 +10,15 @@ function scoreCluster(clusterItems: RawItem[], sourceMap: Map<string, SourceConf
   const ageHours = Math.max(0, (Date.now() - latestPublishedAt) / (1000 * 60 * 60));
   const recencyBoost = Math.max(0, 6 - ageHours / 6);
   const categoryBoost = clusterItems.some((item) => item.sourceCategory === "research") ? 1.5 : 0;
-  return weightScore + uniqueSources.size * 2 + recencyBoost + categoryBoost;
+  const richestText = clusterItems
+    .map((item) => cleanArticleText(item.contentText))
+    .sort((left, right) => right.length - left.length)[0] ?? "";
+  const sentenceCount = splitIntoSentences(richestText).length;
+  const detailPenalty =
+    richestText.length < 180 ? 4 :
+      richestText.length < 360 || sentenceCount < 3 ? 2 :
+        0;
+  return weightScore + uniqueSources.size * 2 + recencyBoost + categoryBoost - detailPenalty;
 }
 
 function chooseClusterTitle(items: RawItem[]): string {

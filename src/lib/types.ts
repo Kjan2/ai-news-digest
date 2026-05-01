@@ -41,8 +41,15 @@ export interface ArticleSummaryRecord extends SummarizedCluster {
   updatedAt: string;
 }
 
+export interface PreviewArticleSummary extends SummarizedCluster {
+  previewOnly: true;
+  providerSource: "user" | "global";
+}
+
+export type ArticleSummaryView = ArticleSummaryRecord | PreviewArticleSummary;
+
 export interface ArticleListItem extends StoredRawItem {
-  summary: ArticleSummaryRecord | null;
+  summary: ArticleSummaryView | null;
   includedInLatestDigest: boolean;
   latestDigestDate: string | null;
 }
@@ -91,6 +98,46 @@ export interface SummarizedCluster {
   tags: string[];
 }
 
+export type SummarySource = "model" | "fallback";
+
+export interface SummaryDiagnostics {
+  source: SummarySource;
+  fallbackReason: string | null;
+}
+
+export interface SummarizedClusterResult extends SummarizedCluster {
+  diagnostics: SummaryDiagnostics;
+}
+
+export interface ProviderConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface UserProviderSettingsRecord {
+  userId: string;
+  displayBaseUrl: string;
+  displayModel: string;
+  apiKeyLast4: string;
+  validationStatus: "valid";
+  validationCheckedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredUserProviderSettingsRecord extends UserProviderSettingsRecord {
+  encryptedPayload: string;
+}
+
+export interface EffectiveProviderConfig {
+  currentUserId: string | null;
+  providerConfig: ProviderConfig | null;
+  source: "user" | "global";
+  previewOnly: boolean;
+  userSettings: UserProviderSettingsRecord | null;
+}
+
 export interface DigestEntryRecord extends SummarizedCluster {
   rank: number;
   canonicalUrl: string;
@@ -104,6 +151,15 @@ export interface DigestRecord {
   contentHash: string;
   createdAt: string;
   entries: DigestEntryRecord[];
+}
+
+export interface DigestPreviewRecord {
+  previewOnly: true;
+  digestDate: string;
+  generatedAt: string;
+  entryCount: number;
+  entries: DigestEntryRecord[];
+  providerSource: "user" | "global";
 }
 
 export interface JobRunRecord {
@@ -156,15 +212,18 @@ export interface RuntimeEnv {
   llmBaseUrl: string | null;
   llmApiKey: string | null;
   llmModel: string | null;
+  userProviderSettingsSecret: string | null;
   telegramBotToken: string | null;
   telegramChatId: string | null;
 }
 
 export interface PipelineResult {
-  status: "success" | "unchanged" | "no_items";
+  status: "success" | "degraded" | "unchanged" | "no_items";
   digestDate: string;
   digestRevision: number | null;
   entryCount: number;
+  fallbackCount: number;
+  fallbackReasons: string[];
   message: string;
   sentTelegram: boolean;
 }

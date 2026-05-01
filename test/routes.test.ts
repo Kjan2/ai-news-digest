@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createApp } from "../src/routes/app.js";
+import { encryptProviderConfig } from "../src/lib/providerSettings.js";
 import { createRuntime } from "../src/lib/runtime.js";
 import type { DigestEntryRecord, RawItem, StoryCluster } from "../src/lib/types.js";
 
@@ -11,6 +12,7 @@ function createTestRuntime(llmOverrides: {
   llmBaseUrl?: string | null;
   llmApiKey?: string | null;
   llmModel?: string | null;
+  userProviderSettingsSecret?: string | null;
 } = {}) {
   const tempDir = mkdtempSync(path.join(os.tmpdir(), "ai-news-digest-"));
   const runtime = createRuntime({
@@ -21,12 +23,47 @@ function createTestRuntime(llmOverrides: {
     appBaseUrl: "http://127.0.0.1:3000",
     llmBaseUrl: llmOverrides.llmBaseUrl ?? null,
     llmApiKey: llmOverrides.llmApiKey ?? null,
-    llmModel: llmOverrides.llmModel ?? null
+    llmModel: llmOverrides.llmModel ?? null,
+    userProviderSettingsSecret: llmOverrides.userProviderSettingsSecret ?? null
   });
   return {
     runtime,
     cleanup: () => rmSync(tempDir, { recursive: true, force: true })
   };
+}
+
+function saveUserProviderSettings(
+  runtime: ReturnType<typeof createRuntime>,
+  userId: string,
+  provider: { baseUrl: string; apiKey: string; model: string }
+): void {
+  const secret = runtime.env.userProviderSettingsSecret;
+  assert.ok(secret);
+  runtime.repo.saveUserProviderSettings({
+    userId,
+    encryptedPayload: encryptProviderConfig(provider, secret),
+    displayBaseUrl: provider.baseUrl,
+    displayModel: provider.model,
+    apiKeyLast4: provider.apiKey.slice(-4),
+    validationCheckedAt: "2026-04-29T10:00:00.000Z"
+  });
+}
+
+function buildFeedXml(title: string, link: string): string {
+  const body = `${title} provides enough context to satisfy the feed-text threshold for preview-only digest tests. It covers product rollout timing, integration work, and enough supporting detail to avoid article extraction. Additional sentences keep the snippet comfortably above the minimum text threshold used by the fetcher.`;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Test Feed</title>
+        <item>
+          <title>${title}</title>
+          <link>${link}</link>
+          <guid>${link}</guid>
+          <pubDate>Wed, 29 Apr 2026 10:00:00 GMT</pubDate>
+          <description>${body}</description>
+        </item>
+      </channel>
+    </rss>`;
 }
 
 function createRawItem(overrides: Partial<RawItem> & Pick<RawItem, "canonicalUrl" | "sourceUrl" | "title">): RawItem {
@@ -405,6 +442,37 @@ test("articles page preserves filters, shows digest membership, and links to the
   }
 });
 
+test("articles page renders excluded sources as a compact dropdown", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.recordRawItems([
+      createRawItem({
+        canonicalUrl: "https://example.com/excluded-ui",
+        sourceUrl: "https://example.com/excluded-ui",
+        title: "Excluded source UI story",
+        sourceId: "deepmind-news",
+        sourceName: "Google DeepMind",
+        sourceCategory: "industry"
+      })
+    ]);
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/articles?excludeSource=openai-news&source=deepmind-news");
+    assert.equal(response.status, 200);
+    const html = await response.text();
+
+    assert.match(html, /<legend class="filter-label">Excluded sources<\/legend>/);
+    assert.match(html, /<details class="source-exclusion-dropdown">/);
+    assert.match(html, /<span>1 extra source hidden<\/span>/);
+    assert.match(html, /name="excludeSource"[\s\S]*value="openai-news"[\s\S]*checked/);
+    assert.match(html, /value="deepmind-news"[\s\S]*disabled/);
+    assert.doesNotMatch(html, /<select name="excludeSource"/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
 test("article reader defaults to digest view and preserves the return path", async () => {
   const { runtime, cleanup } = createTestRuntime();
   try {
@@ -516,10 +584,10 @@ test("digest page renders supporting source links", async () => {
         {
           rank: 1,
           title: "Digest with sources",
-          shortSummary: "Short summary with enough text to satisfy digest rendering.",
-          longSummary: "Long summary with enough detail to satisfy digest rendering and source-link coverage.",
-          whyItMatters: "Why it matters text for digest source-link coverage.",
-          tags: ["industry"],
+          shortSummary: "Lead summary explains the product launch and the customer segment affected by the rollout.",
+          longSummary: "Supporting detail covers preview availability, migration work for existing integrations, and the deployment timing teams need to plan around.",
+          whyItMatters: "This item could create near-term migration and rollout work for teams already shipping AI products.",
+          tags: ["industry", "fallback"],
           canonicalUrl: "https://example.com/digest-source",
           sourceLinks: [
             {
@@ -542,6 +610,10 @@ test("digest page renders supporting source links", async () => {
     const response = await app.request("http://localhost/digests");
     assert.equal(response.status, 200);
     const html = await response.text();
+    assert.match(html, /Lead summary explains the product launch/i);
+    assert.match(html, /Supporting detail covers preview availability/i);
+    assert.match(html, /Why it matters/i);
+    assert.match(html, /Fallback summary/i);
     assert.match(html, /Sources/);
     assert.match(html, /OpenAI News/);
     assert.match(html, /Google DeepMind/);
@@ -735,6 +807,388 @@ test("article toggle refreshes an existing fallback summary when llm is configur
     assert.ok(updated?.summary);
     assert.deepEqual(updated.summary.tags, ["industry"]);
     assert.match(updated.summary.longSummary, /integration work teams should schedule/i);
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("provider settings page requires X-Forwarded-User", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/settings/provider");
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /X-Forwarded-User/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("provider settings can be saved and deleted for the authenticated proxy user", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    userProviderSettingsSecret: "test-secret"
+  });
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    assert.match(String(input), /https:\/\/user-provider\.example\/v1\/chat\/completions/);
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: "ok" } }]
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json"
+        }
+      }
+    );
+  };
+
+  try {
+    const app = createApp(runtime);
+    const form = new FormData();
+    form.set("baseUrl", "https://user-provider.example/v1/");
+    form.set("model", "custom-model");
+    form.set("apiKey", "secret-key-1234");
+
+    const saveResponse = await app.request("http://localhost/settings/provider", {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      },
+      body: form
+    });
+    assert.equal(saveResponse.status, 200);
+    const saveHtml = await saveResponse.text();
+    assert.match(saveHtml, /saved and validated/i);
+    assert.match(saveHtml, /ends with 1234/i);
+
+    const stored = runtime.repo.getStoredUserProviderSettings("alice");
+    assert.equal(stored?.displayBaseUrl, "https://user-provider.example/v1");
+    assert.equal(stored?.displayModel, "custom-model");
+
+    const deleteResponse = await app.request("http://localhost/settings/provider/delete", {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    assert.equal(deleteResponse.status, 200);
+    assert.equal(runtime.repo.getStoredUserProviderSettings("alice"), null);
+    assert.match(await deleteResponse.text(), /Future actions now use the server default provider/i);
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("provider settings save fails cleanly when validation fails", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    userProviderSettingsSecret: "test-secret"
+  });
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async () =>
+    new Response("invalid credentials", {
+      status: 401
+    });
+
+  try {
+    const app = createApp(runtime);
+    const form = new FormData();
+    form.set("baseUrl", "https://broken-provider.example/v1");
+    form.set("model", "bad-model");
+    form.set("apiKey", "bad-key");
+
+    const response = await app.request("http://localhost/settings/provider", {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      },
+      body: form
+    });
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /invalid credentials/i);
+    assert.equal(runtime.repo.getStoredUserProviderSettings("alice"), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("provider settings save and delete are disabled when the secret is absent", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    const app = createApp(runtime);
+    const pageResponse = await app.request("http://localhost/settings/provider", {
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    assert.equal(pageResponse.status, 200);
+    assert.match(await pageResponse.text(), /USER_PROVIDER_SETTINGS_SECRET/);
+
+    const form = new FormData();
+    form.set("baseUrl", "https://user-provider.example/v1");
+    form.set("model", "custom-model");
+    form.set("apiKey", "secret-key");
+
+    const saveResponse = await app.request("http://localhost/settings/provider", {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      },
+      body: form
+    });
+    assert.equal(saveResponse.status, 503);
+    assert.match(await saveResponse.text(), /Saving is disabled/i);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("article summarize with saved user provider returns preview content and does not persist shared summaries", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    llmBaseUrl: "https://global-provider.example/v1",
+    llmApiKey: "global-key",
+    llmModel: "global-model",
+    userProviderSettingsSecret: "test-secret"
+  });
+  const originalFetch = globalThis.fetch;
+  const fetchUrls: string[] = [];
+
+  globalThis.fetch = async (input) => {
+    fetchUrls.push(String(input));
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                title: "User preview summary",
+                shortSummary: "This preview summary comes from the saved user provider and should not be persisted.",
+                longSummary: "The saved user provider generated this longer preview summary for the article. It stays preview-only and never enters shared article_summaries storage.",
+                whyItMatters: "This verifies per-user preview behavior for authenticated reverse-proxy users.",
+                tags: ["industry"]
+              })
+            }
+          }
+        ]
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json"
+        }
+      }
+    );
+  };
+
+  try {
+    runtime.repo.recordRawItems([
+      createRawItem({
+        canonicalUrl: "https://example.com/user-preview-article",
+        sourceUrl: "https://example.com/user-preview-article",
+        title: "User preview article",
+        contentText: "User preview article covers rollout timing and migration work for developers integrating the change."
+      })
+    ]);
+    const item = runtime.repo.listRecentRawItems(1)[0];
+    assert.ok(item);
+    saveUserProviderSettings(runtime, "alice", {
+      baseUrl: "https://user-provider.example/v1",
+      apiKey: "user-key-9999",
+      model: "user-model"
+    });
+
+    const app = createApp(runtime);
+    const response = await app.request(`http://localhost/api/articles/${item.id}/summarize`, {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    assert.equal(response.status, 200);
+    const payload = await response.json() as {
+      item: { summary: { title: string; previewOnly?: boolean } | null };
+      previewOnly: boolean;
+    };
+    assert.equal(payload.previewOnly, true);
+    assert.equal(payload.item.summary?.previewOnly, true);
+    assert.equal(payload.item.summary?.title, "User preview summary");
+    assert.equal(runtime.repo.getArticleListItemById(item.id)?.summary, null);
+    assert.ok(fetchUrls.some((url) => url.includes("https://user-provider.example/v1/chat/completions")));
+    assert.ok(fetchUrls.every((url) => !url.includes("https://global-provider.example/v1/chat/completions")));
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("article summarize without saved user settings persists the shared summary", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    llmBaseUrl: "https://global-provider.example/v1",
+    llmApiKey: "global-key",
+    llmModel: "global-model",
+    userProviderSettingsSecret: "test-secret"
+  });
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    assert.match(String(input), /https:\/\/global-provider\.example\/v1\/chat\/completions/);
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                title: "Global summary title",
+                shortSummary: "This shared summary uses the server default provider because no saved user settings exist.",
+                longSummary: "The server default provider generated this shared summary, so it should be written to article_summaries for later readers.",
+                whyItMatters: "This keeps the existing persistence behavior when there is no per-user provider override.",
+                tags: ["industry"]
+              })
+            }
+          }
+        ]
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json"
+        }
+      }
+    );
+  };
+
+  try {
+    runtime.repo.recordRawItems([
+      createRawItem({
+        canonicalUrl: "https://example.com/global-summary-article",
+        sourceUrl: "https://example.com/global-summary-article",
+        title: "Global summary article",
+        contentText: "Global summary article covers a release that should persist through the shared summary path."
+      })
+    ]);
+    const item = runtime.repo.listRecentRawItems(1)[0];
+    assert.ok(item);
+
+    const app = createApp(runtime);
+    const response = await app.request(`http://localhost/api/articles/${item.id}/summarize`, {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "bob"
+      }
+    });
+    assert.equal(response.status, 200);
+    const payload = await response.json() as { previewOnly: boolean };
+    assert.equal(payload.previewOnly, false);
+    assert.equal(runtime.repo.getArticleListItemById(item.id)?.summary?.title, "Global summary title");
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("full digest preview uses the saved user provider and does not create shared rows", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    llmBaseUrl: "https://global-provider.example/v1",
+    llmApiKey: "global-key",
+    llmModel: "global-model",
+    userProviderSettingsSecret: "test-secret"
+  });
+  const originalFetch = globalThis.fetch;
+  const fetchUrls: string[] = [];
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    fetchUrls.push(url);
+    if (url.includes("/chat/completions")) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  title: "Preview digest entry",
+                  shortSummary: "Preview digest entry short summary generated by the saved user provider.",
+                  longSummary: "Preview digest entry long summary generated during the manual preview flow. It should never be written to shared digest tables or job history.",
+                  whyItMatters: "This verifies the preview-only full digest path.",
+                  tags: ["industry"]
+                })
+              }
+            }
+          ]
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json"
+          }
+        }
+      );
+    }
+
+    return new Response(
+      buildFeedXml(`Feed item for ${url}`, `${url.replace(/\/+$/, "")}/story`),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/rss+xml"
+        }
+      }
+    );
+  };
+
+  try {
+    saveUserProviderSettings(runtime, "alice", {
+      baseUrl: "https://user-provider.example/v1",
+      apiKey: "user-key-9999",
+      model: "user-model"
+    });
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/api/digests/preview", {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    assert.equal(response.status, 200);
+    const payload = await response.json() as {
+      previewOnly: boolean;
+      providerSource: string;
+      entryCount: number;
+    };
+    assert.equal(payload.previewOnly, true);
+    assert.equal(payload.providerSource, "user");
+    assert.ok(payload.entryCount > 0);
+    assert.ok(fetchUrls.some((url) => url.includes("https://user-provider.example/v1/chat/completions")));
+    assert.ok(fetchUrls.every((url) => !url.includes("https://global-provider.example/v1/chat/completions")));
+
+    const counts = {
+      digests: (runtime.db.prepare("SELECT COUNT(*) AS count FROM digests").get() as { count: number }).count,
+      digestEntries: (runtime.db.prepare("SELECT COUNT(*) AS count FROM digest_entries").get() as { count: number }).count,
+      clusters: (runtime.db.prepare("SELECT COUNT(*) AS count FROM clusters").get() as { count: number }).count,
+      clusterItems: (runtime.db.prepare("SELECT COUNT(*) AS count FROM cluster_items").get() as { count: number }).count,
+      jobRuns: (runtime.db.prepare("SELECT COUNT(*) AS count FROM job_runs").get() as { count: number }).count
+    };
+    assert.deepEqual(counts, {
+      digests: 0,
+      digestEntries: 0,
+      clusters: 0,
+      clusterItems: 0,
+      jobRuns: 0
+    });
   } finally {
     globalThis.fetch = originalFetch;
     runtime.db.close();

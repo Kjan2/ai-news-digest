@@ -1,11 +1,14 @@
 import type {
-  ArticleLayout,
   ArticleListItem,
   ArticleListResult,
   ArticleQuery,
+  DigestEntryRecord,
+  ArticleSummaryView,
   DigestRecord,
+  DigestPreviewRecord,
   SiteStatusSnapshot,
-  SourceConfig
+  SourceConfig,
+  UserProviderSettingsRecord
 } from "../lib/types.js";
 import { cleanArticleText, escapeHtml, selectMeaningfulExcerpt } from "../lib/utils/text.js";
 import { formatReadableDate, formatReadableTimestamp } from "../lib/utils/time.js";
@@ -108,6 +111,14 @@ function filterVisibleTags(tags: string[]): string[] {
   return tags.filter((tag) => tag !== "fallback");
 }
 
+function hasFallbackTag(tags: string[]): boolean {
+  return tags.includes("fallback");
+}
+
+function isPreviewSummary(summary: ArticleSummaryView | null | undefined): boolean {
+  return Boolean(summary && "previewOnly" in summary && summary.previewOnly);
+}
+
 function renderDigestBadge(digestDate: string | null): string {
   if (!digestDate) {
     return "";
@@ -181,6 +192,46 @@ function renderLayoutSwitch(query: ArticleQuery): string {
   `;
 }
 
+function renderExcludedSourcePicker(query: ArticleQuery, sources: SourceConfig[]): string {
+  const effectiveExcludedSources = query.excludedSources.filter((sourceId) => sourceId !== query.source);
+  const selectedCount = effectiveExcludedSources.length;
+  const selectedLabel = selectedCount === 0
+    ? "No extra sources hidden"
+    : `${selectedCount} extra source${selectedCount === 1 ? "" : "s"} hidden`;
+
+  return `
+    <fieldset class="filter-field filter-field--excluded">
+      <legend class="filter-label">Excluded sources</legend>
+      <details class="source-exclusion-dropdown">
+        <summary>
+          <span>${escapeHtml(selectedLabel)}</span>
+        </summary>
+        <div class="source-exclusion-menu">
+          <p class="field-hint">Use this for temporary source-level noise; arXiv has its own default filter below.</p>
+          <div class="source-exclusion-list">
+            ${sources.map((source) => {
+              const isActiveSource = query.source === source.id;
+              const isChecked = effectiveExcludedSources.includes(source.id);
+              return `
+                <label class="source-exclusion${isActiveSource ? " source-exclusion--disabled" : ""}">
+                  <input
+                    type="checkbox"
+                    name="excludeSource"
+                    value="${escapeHtml(source.id)}"
+                    ${isChecked ? "checked" : ""}
+                    ${isActiveSource ? "disabled" : ""}
+                  />
+                  <span>${escapeHtml(source.name)}</span>
+                </label>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      </details>
+    </fieldset>
+  `;
+}
+
 function renderFilters(query: ArticleQuery, sources: SourceConfig[], articleList: ArticleListResult): string {
   const clearUrl = buildArticleListUrl({
     ...query,
@@ -208,12 +259,7 @@ function renderFilters(query: ArticleQuery, sources: SourceConfig[], articleList
             ${sources.map((source) => `<option value="${escapeHtml(source.id)}"${query.source === source.id ? " selected" : ""}>${escapeHtml(source.name)}</option>`).join("")}
           </select>
         </label>
-        <label class="filter-field">
-          <span class="filter-label">Excluded sources</span>
-          <select name="excludeSource" multiple size="${Math.min(Math.max(sources.length, 4), 8)}">
-            ${sources.map((source) => `<option value="${escapeHtml(source.id)}"${query.excludedSources.includes(source.id) ? " selected" : ""}>${escapeHtml(source.name)}</option>`).join("")}
-          </select>
-        </label>
+        ${renderExcludedSourcePicker(query, sources)}
         <label class="filter-field">
           <span class="filter-label">Category</span>
           <select name="category">
@@ -297,6 +343,7 @@ function renderReaderCopy(item: ArticleListItem, view: ArticleView): string {
     const visibleTags = filterVisibleTags(item.summary.tags);
     return `
       <section class="reader-copy">
+        ${isPreviewSummary(item.summary) ? "<p class=\"preview-note\"><strong>Preview only.</strong> This summary uses your effective provider settings and is not saved to the shared archive.</p>" : ""}
         <p class="reader-summary">${escapeHtml(item.summary.shortSummary)}</p>
         <p class="muted">${escapeHtml(item.summary.whyItMatters)}</p>
         ${visibleTags.length > 0 ? `<div>${visibleTags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
@@ -360,10 +407,12 @@ export function renderArticleCard(
   const preview = selectMeaningfulExcerpt(item.contentText, item.title, options.query.layout === "rows" ? 520 : 240);
   const title = view === "digested" && item.summary ? item.summary.title : item.title;
   const summary = item.summary;
+  const previewOnly = isPreviewSummary(summary);
   const visibleTags = summary ? filterVisibleTags(summary.tags) : [];
   const body = view === "digested" && summary
     ? `
       <div class="article-card__body article-card__body--${options.query.layout}">
+        ${previewOnly ? "<p class=\"preview-note\"><strong>Preview only.</strong> This summary was generated with your effective provider settings and was not saved to shared article summaries.</p>" : ""}
         <p class="article-card__lede">${escapeHtml(summary.shortSummary)}</p>
         <p class="muted">${escapeHtml(summary.whyItMatters)}</p>
       </div>
@@ -378,7 +427,7 @@ export function renderArticleCard(
         <p class="article-card__lede">${escapeHtml(preview)}</p>
       </div>
     `;
-  const metaLabel = view === "digested" ? "Digested" : "Article";
+  const metaLabel = view === "digested" ? (previewOnly ? "Preview digest" : "Digested") : "Article";
   const toggleTargetView = view === "digested" ? "raw" : "digested";
   const readerUrl = buildReaderUrl(item.id, options.query);
 
@@ -400,7 +449,7 @@ export function renderArticleCard(
         <h3><a class="source-link" href="${escapeHtml(readerUrl)}">${escapeHtml(title)}</a></h3>
         ${body}
         <div class="article-card__footer">
-          ${view === "raw" && summary ? "<span class=\"muted\">Digest ready</span>" : ""}
+          ${view === "raw" && summary ? `<span class="muted">${previewOnly ? "Personal preview available" : "Digest ready"}</span>` : ""}
         </div>
         ${options.errorMessage ? `<p class="status-message">${escapeHtml(options.errorMessage)}</p>` : ""}
       </div>
@@ -442,6 +491,7 @@ export function renderArticlesPage(options: {
   sources: SourceConfig[];
   siteStatus: SiteStatusSnapshot;
   statusMessage?: string;
+  currentUserId?: string | null;
 }): string {
   return renderLayout({
     title: "AI News Digest",
@@ -453,32 +503,66 @@ export function renderArticlesPage(options: {
       statusMessage: options.statusMessage
     }),
     siteStatus: options.siteStatus,
-    mainClass: "main--wide"
+    mainClass: "main--wide",
+    currentUserId: options.currentUserId
   });
 }
 
-function renderDigestEntries(digest: DigestRecord): string {
-  return digest.entries
-    .map((entry) => {
-      const visibleTags = filterVisibleTags(entry.tags);
-      const sourceLinks = entry.sourceLinks
-        .map((link) => `<a class="source-link" href="${escapeHtml(link.url)}" target="_blank" rel="noreferrer">${escapeHtml(link.sourceName)}</a>`)
-        .join(" · ");
+function renderDigestEntry(entry: DigestEntryRecord): string {
+  const visibleTags = filterVisibleTags(entry.tags);
+  const sourceLinks = entry.sourceLinks
+    .map((link) => `<a class="source-link" href="${escapeHtml(link.url)}" target="_blank" rel="noreferrer">${escapeHtml(link.sourceName)}</a>`)
+    .join(" · ");
 
-      return `
-      <article class="digest-entry stack-tight">
+  return `
+    <article class="digest-entry stack-tight">
+      <div class="digest-entry__header">
         <h3><a class="source-link" href="${escapeHtml(entry.canonicalUrl)}" target="_blank" rel="noreferrer">${escapeHtml(entry.title)}</a></h3>
-        <p>${escapeHtml(entry.shortSummary)}</p>
-        <p class="muted">${escapeHtml(entry.whyItMatters)}</p>
-        ${visibleTags.length > 0 ? `<div>${visibleTags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
-        <div class="digest-entry__sources">
-          <span class="muted">Sources</span>
-          <span>${sourceLinks}</span>
-        </div>
-      </article>
-    `;
-    })
+        ${hasFallbackTag(entry.tags) ? '<span class="quality-badge quality-badge--fallback">Fallback summary</span>' : ""}
+      </div>
+      <p class="digest-entry__lead">${escapeHtml(entry.shortSummary)}</p>
+      <p class="digest-entry__support">${escapeHtml(entry.longSummary)}</p>
+      <div class="digest-entry__callout">
+        <span class="digest-entry__callout-label">Why it matters</span>
+        <p>${escapeHtml(entry.whyItMatters)}</p>
+      </div>
+      ${visibleTags.length > 0 ? `<div class="digest-entry__tags">${visibleTags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
+      <div class="digest-entry__sources">
+        <span class="muted">Sources</span>
+        <span>${sourceLinks}</span>
+      </div>
+    </article>
+  `;
+}
+
+function renderDigestEntries(entries: DigestEntryRecord[]): string {
+  return entries
+    .map((entry) => renderDigestEntry(entry))
     .join("");
+}
+
+export function renderDigestPreviewPanel(preview: DigestPreviewRecord | null, statusMessage?: string): string {
+  if (!preview) {
+    return `
+      <section id="digest-preview-panel" class="panel stack">
+        <h2>Preview-only digest</h2>
+        <p class="preview-note">Run a personal preview here to fetch, cluster, and summarize without writing shared digest history or sending Telegram.</p>
+        ${statusMessage ? `<p class="status-message">${escapeHtml(statusMessage)}</p>` : ""}
+      </section>
+    `;
+  }
+
+  return `
+    <section id="digest-preview-panel" class="panel stack">
+      <div class="stack-tight">
+        <h2>Preview-only digest</h2>
+        <p class="preview-note"><strong>Preview only.</strong> Generated on ${escapeHtml(formatReadableTimestamp(preview.generatedAt))} using the ${escapeHtml(preview.providerSource === "user" ? "saved user provider" : "server default provider")}. Nothing in this panel was written to the shared archive.</p>
+        ${statusMessage ? `<p class="status-message">${escapeHtml(statusMessage)}</p>` : ""}
+      </div>
+      <p class="muted">${escapeHtml(formatReadableDate(preview.digestDate))} · ${preview.entryCount} entries</p>
+      ${renderDigestEntries(preview.entries)}
+    </section>
+  `;
 }
 
 export function renderDigestPage(options: {
@@ -486,6 +570,8 @@ export function renderDigestPage(options: {
   archiveDates: string[];
   siteStatus: SiteStatusSnapshot;
   statusMessage?: string;
+  previewDigest?: DigestPreviewRecord | null;
+  currentUserId?: string | null;
 }): string {
   const activeDate = options.digest?.digestDate ?? null;
   const content = `
@@ -494,15 +580,19 @@ export function renderDigestPage(options: {
         <form hx-post="/refresh" hx-target="#digest-refresh-status" hx-swap="outerHTML">
           <button type="submit">Build digest</button>
         </form>
+        <form hx-post="/digests/preview" hx-target="#digest-preview-panel" hx-swap="outerHTML">
+          <button type="submit" class="button-link button-link--subtle">Preview digest only</button>
+        </form>
         ${renderDigestStatus(options.statusMessage ?? "Run the full pipeline only when you need a fresh ranked digest.", "digest-refresh-status")}
       </div>
     </section>
+    ${renderDigestPreviewPanel(options.previewDigest ?? null)}
     ${options.digest
       ? `
         <section class="panel stack">
           <h2>${escapeHtml(formatReadableDate(options.digest.digestDate))}</h2>
           <p class="muted">Revision ${options.digest.revision} · ${options.digest.entries.length} entries</p>
-          ${renderDigestEntries(options.digest)}
+          ${renderDigestEntries(options.digest.entries)}
         </section>
       `
       : `
@@ -518,13 +608,15 @@ export function renderDigestPage(options: {
     title: options.digest ? `AI digest ${options.digest.digestDate}` : "AI digest",
     heading: "Daily Digest",
     content,
-    siteStatus: options.siteStatus
+    siteStatus: options.siteStatus,
+    currentUserId: options.currentUserId
   });
 }
 
 export function renderSourcesPage(options: {
   sources: SourceConfig[];
   siteStatus: SiteStatusSnapshot;
+  currentUserId?: string | null;
 }): string {
   const items = options.sources
     .map((source) => `
@@ -541,7 +633,8 @@ export function renderSourcesPage(options: {
     title: "Digest sources",
     heading: "Sources",
     content: `<section class="panel stack"><ul>${items}</ul></section>`,
-    siteStatus: options.siteStatus
+    siteStatus: options.siteStatus,
+    currentUserId: options.currentUserId
   });
 }
 
@@ -551,6 +644,7 @@ export function renderArticleReaderPage(options: {
   returnTo: string;
   siteStatus: SiteStatusSnapshot;
   errorMessage?: string;
+  currentUserId?: string | null;
 }): string {
   return renderLayout({
     title: options.view === "digested" && options.item.summary
@@ -559,7 +653,8 @@ export function renderArticleReaderPage(options: {
     heading: "Article Reader",
     content: renderArticleReaderPanel(options),
     siteStatus: options.siteStatus,
-    mainClass: "main--reader"
+    mainClass: "main--reader",
+    currentUserId: options.currentUserId
   });
 }
 
@@ -588,7 +683,7 @@ export function renderArticleReaderPanel(options: {
         ${renderDigestBadge(options.item.latestDigestDate)}
       </div>
       <div class="stack-tight">
-        <p class="eyebrow">${options.view === "digested" && options.item.summary ? "Digest view" : "Raw article"}</p>
+        <p class="eyebrow">${options.view === "digested" && options.item.summary ? (isPreviewSummary(options.item.summary) ? "Preview digest" : "Digest view") : "Raw article"}</p>
         <h2 class="reader-heading">
           <a class="reader-heading__link" href="${escapeHtml(options.item.sourceUrl)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a>
         </h2>
@@ -597,6 +692,73 @@ export function renderArticleReaderPanel(options: {
       ${options.errorMessage ? `<p class="status-message">${escapeHtml(options.errorMessage)}</p>` : ""}
     </article>
   `;
+}
+
+export function renderProviderSettingsPage(options: {
+  currentUserId: string;
+  siteStatus: SiteStatusSnapshot;
+  settings: UserProviderSettingsRecord | null;
+  statusMessage?: string;
+  errorMessage?: string;
+  savingDisabled: boolean;
+  formValues?: {
+    baseUrl?: string;
+    model?: string;
+  };
+}): string {
+  const baseUrl = options.formValues?.baseUrl ?? options.settings?.displayBaseUrl ?? "";
+  const model = options.formValues?.model ?? options.settings?.displayModel ?? "";
+  const keyHint = options.settings
+    ? `Current saved key ends with ${escapeHtml(options.settings.apiKeyLast4)}. Leave the API key blank to keep it.`
+    : "Enter an API key to save a new provider configuration for this reverse-proxy user.";
+
+  return renderLayout({
+    title: "Provider settings",
+    heading: "Provider Settings",
+    siteStatus: options.siteStatus,
+    currentUserId: options.currentUserId,
+    content: `
+      <section class="panel stack">
+        <div class="stack-tight">
+          <p class="muted">Authenticated as ${escapeHtml(options.currentUserId)}</p>
+          <p class="preview-note">Saved settings are encrypted at rest and only apply to explicit digest preview actions you trigger yourself.</p>
+          ${options.statusMessage ? `<p>${escapeHtml(options.statusMessage)}</p>` : ""}
+          ${options.errorMessage ? `<p class="status-message">${escapeHtml(options.errorMessage)}</p>` : ""}
+          ${options.savingDisabled ? "<p class=\"status-message\">Saving is disabled because `USER_PROVIDER_SETTINGS_SECRET` is not configured on the server.</p>" : ""}
+        </div>
+        <form method="post" action="/settings/provider" class="stack">
+          <div class="settings-grid">
+            <label class="filter-field filter-field--wide">
+              <span class="filter-label">Provider base URL</span>
+              <input type="url" name="baseUrl" value="${escapeHtml(baseUrl)}" placeholder="https://openrouter.ai/api/v1" ${options.savingDisabled ? "disabled" : ""} required />
+            </label>
+            <label class="filter-field">
+              <span class="filter-label">Model</span>
+              <input type="text" name="model" value="${escapeHtml(model)}" placeholder="openai/gpt-4.1-mini" ${options.savingDisabled ? "disabled" : ""} required />
+            </label>
+            <label class="filter-field">
+              <span class="filter-label">API key</span>
+              <input type="password" name="apiKey" value="" placeholder="${options.settings ? "Leave blank to keep the saved key" : "sk-..."}" ${options.savingDisabled ? "disabled" : ""} />
+            </label>
+          </div>
+          <p class="field-hint">${keyHint}</p>
+          <div class="settings-actions">
+            <button type="submit" ${options.savingDisabled ? "disabled" : ""}>Save provider settings</button>
+          </div>
+        </form>
+        ${options.settings
+          ? `
+            <form method="post" action="/settings/provider/delete">
+              <div class="settings-actions">
+                <button type="submit" class="button-link button-link--subtle" ${options.savingDisabled ? "disabled" : ""}>Delete saved settings</button>
+                <span class="field-hint">Deleting falls back to the server default provider for future actions.</span>
+              </div>
+            </form>
+          `
+          : ""}
+      </section>
+    `
+  });
 }
 
 export function renderDigestStatusPartial(message: string): string {

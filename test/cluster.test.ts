@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { selectTopDigestClusters } from "../src/lib/cluster/clusterStories.js";
-import type { SourceConfig, StoryCluster } from "../src/lib/types.js";
+import { clusterStories, selectTopDigestClusters } from "../src/lib/cluster/clusterStories.js";
+import type { RawItem, SourceConfig, StoryCluster } from "../src/lib/types.js";
 
 const sourceConfigs: SourceConfig[] = [
   {
@@ -65,6 +65,20 @@ function createCluster(sourceId: string, title: string, score: number): StoryClu
   };
 }
 
+function createRawItem(title: string, contentText: string, publishedAt: string): RawItem {
+  return {
+    sourceId: "techcrunch-ai",
+    sourceName: "TechCrunch AI",
+    sourceCategory: "industry",
+    guid: title,
+    canonicalUrl: `https://example.com/${encodeURIComponent(title)}`,
+    sourceUrl: `https://example.com/${encodeURIComponent(title)}`,
+    title,
+    publishedAt,
+    contentText
+  };
+}
+
 test("selectTopDigestClusters caps arxiv group entries before filling remaining slots", () => {
   const clusters = [
     createCluster("arxiv-cs-ai", "arxiv-1", 15),
@@ -112,4 +126,37 @@ test("selectTopDigestClusters still enforces group caps when cluster count equal
     selected.map((cluster) => cluster.title),
     ["arxiv-1", "arxiv-2", "openai-1", "arxiv-3"]
   );
+});
+
+test("clusterStories penalizes very short source stubs against richer stories", () => {
+  const now = Date.now();
+  const stub = createRawItem(
+    "Recent one-sentence AI stub",
+    "OpenAI will begin rolling out its cybersecurity testing tool only to critical cyber defenders at first.",
+    new Date(now).toISOString()
+  );
+  const richer = createRawItem(
+    "Older detailed AI product story",
+    [
+      "A company launched a new AI product for enterprise developers.",
+      "The rollout starts in preview and includes migration guidance for existing integrations.",
+      "It also changes deployment planning for teams that need security reviews before adoption."
+    ].join(" "),
+    new Date(now - 60 * 60 * 1000).toISOString()
+  );
+
+  const clusters = clusterStories([stub, richer], [
+    ...sourceConfigs,
+    {
+      id: "techcrunch-ai",
+      name: "TechCrunch AI",
+      feedUrl: "https://example.com/techcrunch.xml",
+      category: "industry",
+      weight: 3,
+      extractMode: "feed-first",
+      enabled: true
+    }
+  ]);
+
+  assert.equal(clusters[0]?.title, "Older detailed AI product story");
 });

@@ -13,6 +13,7 @@ const envSchema = z.object({
   LLM_BASE_URL: z.string().url().optional().or(z.literal("")),
   LLM_API_KEY: z.string().optional().or(z.literal("")),
   LLM_MODEL: z.string().optional().or(z.literal("")),
+  USER_PROVIDER_SETTINGS_SECRET: z.string().optional().or(z.literal("")),
   TELEGRAM_BOT_TOKEN: z.string().optional().or(z.literal("")),
   TELEGRAM_CHAT_ID: z.string().optional().or(z.literal(""))
 });
@@ -84,6 +85,7 @@ export function loadEnv(): RuntimeEnv {
     llmBaseUrl: toNullable(parsed.LLM_BASE_URL),
     llmApiKey: toNullable(parsed.LLM_API_KEY),
     llmModel: toNullable(parsed.LLM_MODEL),
+    userProviderSettingsSecret: toNullable(parsed.USER_PROVIDER_SETTINGS_SECRET),
     telegramBotToken: toNullable(parsed.TELEGRAM_BOT_TOKEN),
     telegramChatId: toNullable(parsed.TELEGRAM_CHAT_ID)
   };

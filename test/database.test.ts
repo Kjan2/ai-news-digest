@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "../src/lib/db/database.js";
+import { decryptProviderConfig, encryptProviderConfig } from "../src/lib/providerSettings.js";
 
 test("openDatabase adds the new job metadata tables and backfills legacy job types", () => {
   const tempDir = mkdtempSync(path.join(os.tmpdir(), "ai-news-digest-db-"));
@@ -53,6 +54,64 @@ test("openDatabase adds the new job metadata tables and backfills legacy job typ
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'job_run_source_results'")
       .get() as { name: string } | undefined;
     assert.equal(table?.name, "job_run_source_results");
+
+    const providerTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_provider_settings'")
+      .get() as { name: string } | undefined;
+    assert.equal(providerTable?.name, "user_provider_settings");
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("encrypted provider payloads round-trip and do not store plaintext api keys", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "ai-news-digest-db-"));
+  const filename = path.join(tempDir, "provider.sqlite");
+  const db = openDatabase(filename);
+
+  try {
+    const secret = "test-secret";
+    const provider = {
+      baseUrl: "https://user-provider.example/v1",
+      apiKey: "super-secret-api-key",
+      model: "custom-model"
+    };
+    const encryptedPayload = encryptProviderConfig(provider, secret);
+    const decrypted = decryptProviderConfig(encryptedPayload, secret);
+    assert.deepEqual(decrypted, provider);
+
+    db.prepare(`
+      INSERT INTO user_provider_settings (
+        user_id,
+        encrypted_payload,
+        display_base_url,
+        display_model,
+        api_key_last4,
+        validation_status,
+        validation_checked_at,
+        created_at,
+        updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      "alice",
+      encryptedPayload,
+      provider.baseUrl,
+      provider.model,
+      provider.apiKey.slice(-4),
+      "valid",
+      "2026-04-29T10:00:00.000Z",
+      "2026-04-29T10:00:00.000Z",
+      "2026-04-29T10:00:00.000Z"
+    );
+
+    const row = db.prepare("SELECT * FROM user_provider_settings WHERE user_id = ?").get("alice") as Record<string, string>;
+    const serialized = JSON.stringify(row);
+    assert.ok(serialized.includes(provider.baseUrl));
+    assert.ok(serialized.includes(provider.model));
+    assert.ok(serialized.includes(provider.apiKey.slice(-4)));
+    assert.ok(!serialized.includes(provider.apiKey));
   } finally {
     db.close();
     rmSync(tempDir, { recursive: true, force: true });

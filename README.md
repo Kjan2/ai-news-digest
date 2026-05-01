@@ -39,6 +39,12 @@ Then digest a single stored article:
 curl -X POST http://127.0.0.1:3000/api/articles/123/summarize
 ```
 
+Preview a full digest without writing shared archive/history rows:
+
+```bash
+curl -X POST http://127.0.0.1:3000/api/digests/preview
+```
+
 Inspect recent stored data from the terminal:
 
 ```bash
@@ -55,12 +61,21 @@ JSON endpoints:
 - `GET /api/articles`
 - `POST /api/articles/refresh`
 - `POST /api/articles/:id/summarize`
+- `POST /api/digests/preview`
 - `POST /api/refresh`
 
 ## Production shape
 
 - Run the web process with `systemd`.
 - Schedule `npm run digest` with the included timer unit.
-- Put `nginx` basic auth in front of the app.
+- Put `nginx` basic auth in front of the app and forward `X-Forwarded-User: $remote_user`.
+- Configure `USER_PROVIDER_SETTINGS_SECRET` if you want authenticated reverse-proxy users to save encrypted per-user OpenAI-compatible provider settings.
+
+Per-user provider settings:
+
+- The app treats the reverse-proxy username from `X-Forwarded-User` as the user identity. No app-native login is added.
+- Saved user settings store `baseUrl`, `apiKey`, and `model` encrypted in SQLite. Clear-text metadata is limited to display values and key suffixes.
+- User-triggered article summaries and digest previews use the saved user provider when present and return preview-only results.
+- Scheduled/shared digests still use the global `LLM_*` server settings only.
 
 See `ops/` for sample units and proxy config.

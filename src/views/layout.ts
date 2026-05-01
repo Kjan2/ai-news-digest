@@ -42,6 +42,7 @@ export function renderLayout(options: {
   content: string;
   siteStatus: SiteStatusSnapshot;
   mainClass?: string;
+  currentUserId?: string | null;
 }): string {
   return `<!DOCTYPE html>
   <html lang="en">
@@ -112,11 +113,16 @@ export function renderLayout(options: {
           display: flex;
           gap: 10px;
           flex-wrap: wrap;
+          align-items: center;
         }
         nav a {
           text-decoration: none;
           color: var(--accent);
           font-weight: 600;
+        }
+        .nav-user {
+          color: var(--muted);
+          font-size: 0.9rem;
         }
         .muted {
           color: var(--muted);
@@ -172,11 +178,18 @@ export function renderLayout(options: {
         form {
           margin: 0;
         }
+        fieldset {
+          margin: 0;
+          padding: 0;
+          border: 0;
+          min-width: 0;
+        }
         .filter-form {
           display: grid;
           gap: 12px;
         }
-        .filter-grid {
+        .filter-grid,
+        .settings-grid {
           display: grid;
           gap: 12px;
           grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -185,7 +198,8 @@ export function renderLayout(options: {
           display: grid;
           gap: 6px;
         }
-        .filter-field--search {
+        .filter-field--search,
+        .filter-field--wide {
           grid-column: 1 / -1;
         }
         .filter-label {
@@ -196,6 +210,9 @@ export function renderLayout(options: {
           color: var(--muted);
         }
         input[type="search"],
+        input[type="text"],
+        input[type="url"],
+        input[type="password"],
         select {
           width: 100%;
           min-height: 42px;
@@ -213,6 +230,91 @@ export function renderLayout(options: {
         .filter-field--checkbox {
           align-content: end;
         }
+        .source-exclusion-dropdown {
+          position: relative;
+        }
+        .source-exclusion-dropdown summary {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          width: 100%;
+          min-height: 42px;
+          border: 1px solid var(--line);
+          border-radius: 12px;
+          background: white;
+          color: var(--text);
+          padding: 0 12px;
+          font: inherit;
+          cursor: pointer;
+          list-style: none;
+        }
+        .source-exclusion-dropdown summary::-webkit-details-marker {
+          display: none;
+        }
+        .source-exclusion-dropdown summary::after {
+          content: "";
+          width: 8px;
+          height: 8px;
+          border-right: 2px solid var(--muted);
+          border-bottom: 2px solid var(--muted);
+          transform: rotate(45deg) translateY(-2px);
+          flex-shrink: 0;
+        }
+        .source-exclusion-dropdown[open] summary::after {
+          transform: rotate(225deg) translateY(-2px);
+        }
+        .source-exclusion-menu {
+          position: absolute;
+          z-index: 20;
+          top: calc(100% + 6px);
+          left: 0;
+          right: 0;
+          display: grid;
+          gap: 8px;
+          min-width: min(360px, calc(100vw - 32px));
+          padding: 12px;
+          border: 1px solid var(--line);
+          border-radius: 14px;
+          background: var(--panel);
+          box-shadow: 0 16px 36px rgba(31, 27, 22, 0.14);
+        }
+        .source-exclusion-list {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          max-height: 150px;
+          overflow: auto;
+        }
+        .source-exclusion {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          min-height: 34px;
+          padding: 6px 10px;
+          border: 1px solid var(--line);
+          border-radius: 999px;
+          background: white;
+          color: var(--text);
+          cursor: pointer;
+          user-select: none;
+        }
+        .source-exclusion:has(input:checked) {
+          border-color: #9bcac2;
+          background: var(--accent-soft);
+          color: var(--accent);
+          font-weight: 700;
+        }
+        .source-exclusion--disabled {
+          opacity: 0.55;
+          cursor: not-allowed;
+        }
+        .source-exclusion input {
+          width: 16px;
+          height: 16px;
+          margin: 0;
+          accent-color: var(--accent);
+        }
         .checkbox-field {
           display: inline-flex;
           align-items: center;
@@ -225,7 +327,8 @@ export function renderLayout(options: {
           height: 18px;
           margin: 0;
         }
-        .filter-actions {
+        .filter-actions,
+        .settings-actions {
           display: flex;
           flex-wrap: wrap;
           align-items: center;
@@ -254,6 +357,11 @@ export function renderLayout(options: {
         .button-link--subtle {
           background: var(--accent-soft);
           color: var(--accent);
+        }
+        button[disabled],
+        input[disabled] {
+          opacity: 0.6;
+          cursor: not-allowed;
         }
         .icon-button {
           display: inline-flex;
@@ -397,7 +505,8 @@ export function renderLayout(options: {
           text-decoration: underline;
         }
         .tag,
-        .digest-badge {
+        .digest-badge,
+        .quality-badge {
           display: inline-flex;
           align-items: center;
           margin-right: 8px;
@@ -413,7 +522,21 @@ export function renderLayout(options: {
           background: #e7f1ff;
           color: #1e5aa8;
         }
+        .quality-badge--fallback {
+          margin-right: 0;
+          margin-bottom: 0;
+          background: var(--warning-soft);
+          color: var(--warning);
+        }
         .status-message {
+          color: var(--warning);
+        }
+        .preview-note,
+        .field-hint {
+          color: var(--muted);
+          font-size: 0.95rem;
+        }
+        .preview-note strong {
           color: var(--warning);
         }
         .status-strip {
@@ -453,6 +576,43 @@ export function renderLayout(options: {
           display: flex;
           flex-wrap: wrap;
           gap: 8px;
+          align-items: center;
+        }
+        .digest-entry__header {
+          display: flex;
+          justify-content: space-between;
+          align-items: start;
+          gap: 12px;
+          flex-wrap: wrap;
+        }
+        .digest-entry__lead {
+          font-size: 1.02rem;
+          line-height: 1.75;
+          max-width: 72ch;
+        }
+        .digest-entry__support {
+          max-width: 76ch;
+          color: var(--text);
+        }
+        .digest-entry__callout {
+          display: grid;
+          gap: 4px;
+          padding: 12px 14px;
+          border-radius: 14px;
+          background: rgba(15, 118, 110, 0.08);
+          border: 1px solid rgba(15, 118, 110, 0.18);
+          max-width: 76ch;
+        }
+        .digest-entry__callout-label {
+          color: var(--accent);
+          font-size: 0.8rem;
+          font-weight: 700;
+          letter-spacing: 0.06em;
+          text-transform: uppercase;
+        }
+        .digest-entry__tags {
+          display: flex;
+          flex-wrap: wrap;
           align-items: center;
         }
         details {
@@ -518,21 +678,21 @@ export function renderLayout(options: {
     </head>
     <body>
       <main${options.mainClass ? ` class="${escapeHtml(options.mainClass)}"` : ""}>
-        <header class="header">
+        <div class="header">
           <div class="header-title">
-            <p class="muted">AI news monitor</p>
+            <p class="muted">Lean VPS-first AI coverage</p>
             <h1>${escapeHtml(options.heading)}</h1>
           </div>
           <nav>
             <a href="/">Articles</a>
-            <a href="/digests">Digest</a>
+            <a href="/digests">Digests</a>
             <a href="/sources">Sources</a>
+            ${options.currentUserId ? `<a href="/settings/provider">Provider settings</a>` : ""}
+            ${options.currentUserId ? `<span class="nav-user">${escapeHtml(options.currentUserId)}</span>` : ""}
           </nav>
-        </header>
+        </div>
         ${renderSiteStatus(options.siteStatus)}
-        <section class="stack">
-          ${options.content}
-        </section>
+        ${options.content}
       </main>
     </body>
   </html>`;

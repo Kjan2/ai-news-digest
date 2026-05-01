@@ -11,6 +11,7 @@ import type {
   JobType,
   RawItem,
   SiteStatusSnapshot,
+  StoredUserProviderSettingsRecord,
   SourceConfig,
   SourceFetchResult,
   StoredRawItem,
@@ -60,6 +61,18 @@ interface JobRunRow {
 
 interface CountRow {
   count: number;
+}
+
+interface UserProviderSettingsRow {
+  user_id: string;
+  encrypted_payload: string;
+  display_base_url: string;
+  display_model: string;
+  api_key_last4: string;
+  validation_status: "valid";
+  validation_checked_at: string;
+  created_at: string;
+  updated_at: string;
 }
 
 const ARTICLE_ROWS_CTE = `
@@ -194,6 +207,20 @@ export class Repository {
       errorText: row.error_text,
       createdCount: row.created_count,
       jobType: row.job_type
+    };
+  }
+
+  private mapUserProviderSettingsRow(row: UserProviderSettingsRow): StoredUserProviderSettingsRecord {
+    return {
+      userId: row.user_id,
+      encryptedPayload: row.encrypted_payload,
+      displayBaseUrl: row.display_base_url,
+      displayModel: row.display_model,
+      apiKeyLast4: row.api_key_last4,
+      validationStatus: row.validation_status,
+      validationCheckedAt: row.validation_checked_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
     };
   }
 
@@ -711,6 +738,81 @@ export class Repository {
         createdAt,
         now
       );
+  }
+
+  getStoredUserProviderSettings(userId: string): StoredUserProviderSettingsRecord | null {
+    const row = this.db
+      .prepare(`
+        SELECT
+          user_id,
+          encrypted_payload,
+          display_base_url,
+          display_model,
+          api_key_last4,
+          validation_status,
+          validation_checked_at,
+          created_at,
+          updated_at
+        FROM user_provider_settings
+        WHERE user_id = ?
+        LIMIT 1
+      `)
+      .get(userId) as UserProviderSettingsRow | undefined;
+
+    return row ? this.mapUserProviderSettingsRow(row) : null;
+  }
+
+  saveUserProviderSettings(input: {
+    userId: string;
+    encryptedPayload: string;
+    displayBaseUrl: string;
+    displayModel: string;
+    apiKeyLast4: string;
+    validationCheckedAt: string;
+  }): void {
+    const existing = this.db
+      .prepare("SELECT created_at FROM user_provider_settings WHERE user_id = ?")
+      .get(input.userId) as { created_at: string } | undefined;
+    const now = new Date().toISOString();
+    const createdAt = existing?.created_at ?? now;
+
+    this.db
+      .prepare(`
+        INSERT INTO user_provider_settings (
+          user_id,
+          encrypted_payload,
+          display_base_url,
+          display_model,
+          api_key_last4,
+          validation_status,
+          validation_checked_at,
+          created_at,
+          updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, 'valid', ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          encrypted_payload = excluded.encrypted_payload,
+          display_base_url = excluded.display_base_url,
+          display_model = excluded.display_model,
+          api_key_last4 = excluded.api_key_last4,
+          validation_status = excluded.validation_status,
+          validation_checked_at = excluded.validation_checked_at,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        input.userId,
+        input.encryptedPayload,
+        input.displayBaseUrl,
+        input.displayModel,
+        input.apiKeyLast4,
+        input.validationCheckedAt,
+        createdAt,
+        now
+      );
+  }
+
+  deleteUserProviderSettings(userId: string): void {
+    this.db.prepare("DELETE FROM user_provider_settings WHERE user_id = ?").run(userId);
   }
 
   getLastJobRun(): JobRunRecord | null {

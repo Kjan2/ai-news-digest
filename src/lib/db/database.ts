@@ -129,6 +129,18 @@ export function openDatabase(filename: string): Database.Database {
       error_text TEXT,
       PRIMARY KEY (job_run_id, source_id)
     );
+
+    CREATE TABLE IF NOT EXISTS user_provider_settings (
+      user_id TEXT PRIMARY KEY,
+      encrypted_payload TEXT NOT NULL,
+      display_base_url TEXT NOT NULL,
+      display_model TEXT NOT NULL,
+      api_key_last4 TEXT NOT NULL,
+      validation_status TEXT NOT NULL,
+      validation_checked_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   ensureColumn(db, "job_runs", "job_type", "TEXT");
@@ -138,6 +150,9 @@ export function openDatabase(filename: string): Database.Database {
 
     CREATE INDEX IF NOT EXISTS idx_job_run_source_results_job_run_id
     ON job_run_source_results(job_run_id);
+
+    CREATE INDEX IF NOT EXISTS idx_user_provider_settings_updated_at
+    ON user_provider_settings(updated_at DESC);
   `);
   backfillJobTypes(db);
 

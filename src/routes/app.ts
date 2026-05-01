@@ -2,28 +2,39 @@ import { Hono } from "hono";
 import type {
   ArticleInclusionFilter,
   ArticleLayout,
+  ArticleListItem,
   ArticleQuery,
   ArticleSummaryFilter,
-  SourceCategory
+  PreviewArticleSummary,
+  ProviderConfig,
+  SourceCategory,
+  SummarizedCluster
 } from "../lib/types.js";
 import { LockBusyError } from "../lib/utils/lock.js";
-import { refreshRawItems, runDigestPipeline } from "../jobs/runDigest.js";
+import { previewDigest, refreshRawItems, runDigestPipeline } from "../jobs/runDigest.js";
 import type { RuntimeContext } from "../lib/runtime.js";
-import { summarizeSingleItem } from "../lib/summarizer/openaiCompatible.js";
+import {
+  decryptProviderConfig,
+  encryptProviderConfig,
+  maskApiKeyLast4,
+  normalizeProviderConfig,
+  readStoredUserProviderConfig,
+  resolveCurrentUserId,
+  resolveEffectiveProviderConfig
+} from "../lib/providerSettings.js";
+import { summarizeSingleItem, validateProviderConfig } from "../lib/summarizer/openaiCompatible.js";
 import {
   renderArticleCard,
   renderArticleReaderPanel,
   renderArticleReaderPage,
   renderArticlesPanel,
   renderArticlesPage,
+  renderDigestPreviewPanel,
   renderDigestStatusPartial,
   renderDigestPage,
+  renderProviderSettingsPage,
   renderSourcesPage
 } from "../views/pages.js";
-
-function hasLlmConfig(runtime: RuntimeContext): boolean {
-  return Boolean(runtime.env.llmBaseUrl && runtime.env.llmApiKey && runtime.env.llmModel);
-}
 
 function sanitizePath(value: string | null | undefined): string {
   if (!value || !value.startsWith("/") || value.startsWith("//")) {
@@ -144,53 +155,297 @@ function buildReaderLocation(itemId: number, returnTo: string, view: "raw" | "di
   return `/articles/${itemId}?${params.toString()}`;
 }
 
-function renderArticleIndex(runtime: RuntimeContext, query: ArticleQuery, statusMessage?: string): string {
+function renderArticleIndex(runtime: RuntimeContext, query: ArticleQuery, currentUserId: string | null, statusMessage?: string): string {
   return renderArticlesPage({
     articleList: runtime.repo.listArticles(query),
     query,
     sources: runtime.repo.listSources(),
     siteStatus: runtime.repo.getSiteStatus(),
-    statusMessage
+    statusMessage,
+    currentUserId
   });
+}
+
+function resolveRequestUserId(headerValue: string | undefined): string | null {
+  return resolveCurrentUserId(headerValue ?? null);
+}
+
+function buildPreviewSummary(summary: SummarizedCluster, providerSource: "user" | "global"): PreviewArticleSummary {
+  return {
+    ...summary,
+    previewOnly: true,
+    providerSource
+  };
+}
+
+function buildPreviewArticle(item: ArticleListItem, summary: SummarizedCluster, providerSource: "user" | "global"): ArticleListItem {
+  return {
+    ...item,
+    summary: buildPreviewSummary(summary, providerSource)
+  };
+}
+
+async function generateArticleSummary(runtime: RuntimeContext, itemId: number, currentUserId: string | null): Promise<{
+  item: ArticleListItem;
+  summary: SummarizedCluster;
+  previewOnly: boolean;
+}> {
+  const rawItem = runtime.repo.getRawItemById(itemId);
+  const article = runtime.repo.getArticleListItemById(itemId);
+  if (!rawItem || !article) {
+    throw new Error("Article not found.");
+  }
+
+  const effective = resolveEffectiveProviderConfig({
+    env: runtime.env,
+    repo: runtime.repo,
+    currentUserId
+  });
+  const summary = await summarizeSingleItem(rawItem, effective.providerConfig);
+
+  if (effective.previewOnly) {
+    return {
+      item: buildPreviewArticle(article, summary, effective.source),
+      summary,
+      previewOnly: true
+    };
+  }
+
+  runtime.repo.saveArticleSummary(itemId, summary);
+  const updated = runtime.repo.getArticleListItemById(itemId);
+  if (!updated) {
+    throw new Error("Article summary was created but the article could not be reloaded.");
+  }
+
+  return {
+    item: updated,
+    summary,
+    previewOnly: false
+  };
+}
+
+async function ensureArticleSummary(runtime: RuntimeContext, itemId: number, currentUserId: string | null): Promise<ArticleListItem> {
+  const article = runtime.repo.getArticleListItemById(itemId);
+  if (!article) {
+    throw new Error("Article not found.");
+  }
+
+  const effective = resolveEffectiveProviderConfig({
+    env: runtime.env,
+    repo: runtime.repo,
+    currentUserId
+  });
+
+  if (effective.previewOnly) {
+    const rawItem = runtime.repo.getRawItemById(itemId);
+    if (!rawItem) {
+      throw new Error("Article not found.");
+    }
+    const summary = await summarizeSingleItem(rawItem, effective.providerConfig);
+    return buildPreviewArticle(article, summary, effective.source);
+  }
+
+  const shouldRefreshFallbackSummary =
+    article.summary?.tags.includes("fallback") && effective.providerConfig !== null;
+
+  if (article.summary && !shouldRefreshFallbackSummary) {
+    return article;
+  }
+
+  return (await generateArticleSummary(runtime, itemId, currentUserId)).item;
+}
+
+function requireCurrentUser(runtime: RuntimeContext, currentUserId: string | null): string | null {
+  if (currentUserId) {
+    return currentUserId;
+  }
+
+  return null;
+}
+
+function parseProviderForm(form: FormData, existingProvider: ProviderConfig | null): ProviderConfig {
+  const baseUrl = parseQueryValue(form, "baseUrl")?.trim() ?? "";
+  const model = parseQueryValue(form, "model")?.trim() ?? "";
+  const submittedApiKey = parseQueryValue(form, "apiKey")?.trim() ?? "";
+  const apiKey = submittedApiKey || existingProvider?.apiKey || "";
+
+  if (!baseUrl || !model || !apiKey) {
+    throw new Error("Provider base URL, model, and API key are required.");
+  }
+
+  try {
+    return normalizeProviderConfig({
+      baseUrl: new URL(baseUrl).toString(),
+      model,
+      apiKey
+    });
+  } catch {
+    throw new Error("Provider base URL must be a valid absolute URL.");
+  }
 }
 
 export function createApp(runtime: RuntimeContext): Hono {
   const app = new Hono();
 
   app.get("/", (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const query = parseArticleQueryFromRequest(c.req.url, c.req.path);
-    return c.html(renderArticleIndex(runtime, query));
+    return c.html(renderArticleIndex(runtime, query, currentUserId));
   });
 
   app.get("/digests", (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const digest = runtime.repo.getLatestDigest();
     const archiveDates = runtime.repo.listArchiveDates();
     const siteStatus = runtime.repo.getSiteStatus();
-    return c.html(renderDigestPage({ digest, archiveDates, siteStatus }));
+    return c.html(renderDigestPage({ digest, archiveDates, siteStatus, currentUserId }));
   });
 
   app.get("/digest/:date", (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const digest = runtime.repo.getDigestByDate(c.req.param("date"));
     const archiveDates = runtime.repo.listArchiveDates();
     const siteStatus = runtime.repo.getSiteStatus();
-    return c.html(renderDigestPage({ digest, archiveDates, siteStatus }));
+    return c.html(renderDigestPage({ digest, archiveDates, siteStatus, currentUserId }));
   });
 
   app.get("/sources", (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     return c.html(
       renderSourcesPage({
         sources: runtime.repo.listSources(),
-        siteStatus: runtime.repo.getSiteStatus()
+        siteStatus: runtime.repo.getSiteStatus(),
+        currentUserId
+      })
+    );
+  });
+
+  app.get("/settings/provider", (c) => {
+    const currentUserId = requireCurrentUser(runtime, resolveRequestUserId(c.req.header("X-Forwarded-User")));
+    if (!currentUserId) {
+      c.status(400);
+      return c.html("<div class=\"muted\">Provider settings require the reverse proxy to send X-Forwarded-User.</div>");
+    }
+
+    return c.html(
+      renderProviderSettingsPage({
+        currentUserId,
+        siteStatus: runtime.repo.getSiteStatus(),
+        settings: runtime.repo.getStoredUserProviderSettings(currentUserId),
+        savingDisabled: !runtime.env.userProviderSettingsSecret
+      })
+    );
+  });
+
+  app.post("/settings/provider", async (c) => {
+    const currentUserId = requireCurrentUser(runtime, resolveRequestUserId(c.req.header("X-Forwarded-User")));
+    if (!currentUserId) {
+      c.status(400);
+      return c.html("<div class=\"muted\">Provider settings require the reverse proxy to send X-Forwarded-User.</div>");
+    }
+
+    const form = await c.req.formData();
+    const stored = runtime.repo.getStoredUserProviderSettings(currentUserId);
+    const existingProvider = stored
+      ? readStoredUserProviderConfig(stored, runtime.env.userProviderSettingsSecret)
+      : null;
+
+    if (!runtime.env.userProviderSettingsSecret) {
+      c.status(503);
+      return c.html(
+        renderProviderSettingsPage({
+          currentUserId,
+          siteStatus: runtime.repo.getSiteStatus(),
+          settings: stored,
+          savingDisabled: true,
+          errorMessage: "Saving is disabled until USER_PROVIDER_SETTINGS_SECRET is configured.",
+          formValues: {
+            baseUrl: parseQueryValue(form, "baseUrl") ?? stored?.displayBaseUrl ?? "",
+            model: parseQueryValue(form, "model") ?? stored?.displayModel ?? ""
+          }
+        })
+      );
+    }
+
+    try {
+      const provider = parseProviderForm(form, existingProvider);
+      await validateProviderConfig(provider);
+      runtime.repo.saveUserProviderSettings({
+        userId: currentUserId,
+        encryptedPayload: encryptProviderConfig(provider, runtime.env.userProviderSettingsSecret),
+        displayBaseUrl: provider.baseUrl,
+        displayModel: provider.model,
+        apiKeyLast4: maskApiKeyLast4(provider.apiKey),
+        validationCheckedAt: new Date().toISOString()
+      });
+
+      return c.html(
+        renderProviderSettingsPage({
+          currentUserId,
+          siteStatus: runtime.repo.getSiteStatus(),
+          settings: runtime.repo.getStoredUserProviderSettings(currentUserId),
+          savingDisabled: false,
+          statusMessage: "Provider settings saved and validated."
+        })
+      );
+    } catch (error) {
+      c.status(400);
+      return c.html(
+        renderProviderSettingsPage({
+          currentUserId,
+          siteStatus: runtime.repo.getSiteStatus(),
+          settings: stored,
+          savingDisabled: false,
+          errorMessage: error instanceof Error ? error.message : "Provider settings could not be saved.",
+          formValues: {
+            baseUrl: parseQueryValue(form, "baseUrl") ?? stored?.displayBaseUrl ?? "",
+            model: parseQueryValue(form, "model") ?? stored?.displayModel ?? ""
+          }
+        })
+      );
+    }
+  });
+
+  app.post("/settings/provider/delete", async (c) => {
+    const currentUserId = requireCurrentUser(runtime, resolveRequestUserId(c.req.header("X-Forwarded-User")));
+    if (!currentUserId) {
+      c.status(400);
+      return c.html("<div class=\"muted\">Provider settings require the reverse proxy to send X-Forwarded-User.</div>");
+    }
+
+    if (!runtime.env.userProviderSettingsSecret) {
+      c.status(503);
+      return c.html(
+        renderProviderSettingsPage({
+          currentUserId,
+          siteStatus: runtime.repo.getSiteStatus(),
+          settings: runtime.repo.getStoredUserProviderSettings(currentUserId),
+          savingDisabled: true,
+          errorMessage: "Deleting is disabled until USER_PROVIDER_SETTINGS_SECRET is configured."
+        })
+      );
+    }
+
+    runtime.repo.deleteUserProviderSettings(currentUserId);
+    return c.html(
+      renderProviderSettingsPage({
+        currentUserId,
+        siteStatus: runtime.repo.getSiteStatus(),
+        settings: null,
+        savingDisabled: false,
+        statusMessage: "Saved provider settings were deleted. Future actions now use the server default provider."
       })
     );
   });
 
   app.get("/articles", (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const query = parseArticleQueryFromRequest(c.req.url, c.req.path);
-    return c.html(renderArticleIndex(runtime, query));
+    return c.html(renderArticleIndex(runtime, query, currentUserId));
   });
 
   app.get("/articles/:id", (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const item = runtime.repo.getArticleListItemById(Number(c.req.param("id")));
     if (!item) {
       c.status(404);
@@ -205,7 +460,8 @@ export function createApp(runtime: RuntimeContext): Hono {
         item,
         view,
         returnTo,
-        siteStatus: runtime.repo.getSiteStatus()
+        siteStatus: runtime.repo.getSiteStatus(),
+        currentUserId
       })
     );
   });
@@ -224,7 +480,29 @@ export function createApp(runtime: RuntimeContext): Hono {
     }
   });
 
+  app.post("/digests/preview", async (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const effective = resolveEffectiveProviderConfig({
+      env: runtime.env,
+      repo: runtime.repo,
+      currentUserId
+    });
+
+    try {
+      const preview = await previewDigest(runtime, effective.providerConfig, effective.source);
+      return c.html(renderDigestPreviewPanel(preview));
+    } catch (error) {
+      if (error instanceof LockBusyError) {
+        c.status(409);
+        return c.html(renderDigestPreviewPanel(null, "Digest preview is unavailable while another job is running."));
+      }
+      c.status(500);
+      return c.html(renderDigestPreviewPanel(null, "Digest preview failed. Check server logs."));
+    }
+  });
+
   app.post("/articles/refresh", async (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const form = await c.req.formData();
     const query = buildArticleQueryFromParams(form, sanitizePath(parseQueryValue(form, "path")));
     try {
@@ -262,6 +540,7 @@ export function createApp(runtime: RuntimeContext): Hono {
   });
 
   app.post("/articles/:id/toggle", async (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const itemId = Number(c.req.param("id"));
     const article = runtime.repo.getArticleListItemById(itemId);
     if (!article) {
@@ -280,22 +559,9 @@ export function createApp(runtime: RuntimeContext): Hono {
       return c.html(renderArticleCard(article, { view: "raw", query }));
     }
 
-    const shouldRefreshFallbackSummary =
-      article.summary?.tags.includes("fallback") && hasLlmConfig(runtime);
-
-    if (article.summary && !shouldRefreshFallbackSummary) {
-      return c.html(renderArticleCard(article, { view: "digested", query }));
-    }
-
     try {
-      const summary = await summarizeSingleItem(article, runtime.env);
-      runtime.repo.saveArticleSummary(article.id, summary);
-      const updated = runtime.repo.getArticleListItemById(article.id);
-      if (!updated) {
-        c.status(500);
-        return c.html("<div class=\"muted\">Article summary was created but the card could not be reloaded.</div>");
-      }
-      return c.html(renderArticleCard(updated, { view: "digested", query }));
+      const summarized = await ensureArticleSummary(runtime, itemId, currentUserId);
+      return c.html(renderArticleCard(summarized, { view: "digested", query }));
     } catch {
       c.status(500);
       return c.html(renderArticleCard(article, { view: "raw", query, errorMessage: "Article digest failed. Check server logs." }));
@@ -303,6 +569,7 @@ export function createApp(runtime: RuntimeContext): Hono {
   });
 
   app.post("/articles/:id/reader-toggle", async (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
     const itemId = Number(c.req.param("id"));
     const article = runtime.repo.getArticleListItemById(itemId);
     if (!article) {
@@ -320,22 +587,9 @@ export function createApp(runtime: RuntimeContext): Hono {
       return c.html(renderArticleReaderPanel({ item: article, view: "raw", returnTo }));
     }
 
-    const shouldRefreshFallbackSummary =
-      article.summary?.tags.includes("fallback") && hasLlmConfig(runtime);
-
-    if (article.summary && !shouldRefreshFallbackSummary) {
-      return c.html(renderArticleReaderPanel({ item: article, view: "digested", returnTo }));
-    }
-
     try {
-      const summary = await summarizeSingleItem(article, runtime.env);
-      runtime.repo.saveArticleSummary(article.id, summary);
-      const updated = runtime.repo.getArticleListItemById(article.id);
-      if (!updated) {
-        c.status(500);
-        return c.html("<div class=\"muted\">Article summary was created but the reader could not be reloaded.</div>");
-      }
-      return c.html(renderArticleReaderPanel({ item: updated, view: "digested", returnTo }));
+      const summarized = await ensureArticleSummary(runtime, itemId, currentUserId);
+      return c.html(renderArticleReaderPanel({ item: summarized, view: "digested", returnTo }));
     } catch {
       c.status(500);
       return c.html(
@@ -350,8 +604,10 @@ export function createApp(runtime: RuntimeContext): Hono {
   });
 
   app.post("/articles/:id/summarize", async (c) => {
-    const item = runtime.repo.getRawItemById(Number(c.req.param("id")));
-    if (!item) {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const itemId = Number(c.req.param("id"));
+    const article = runtime.repo.getArticleListItemById(itemId);
+    if (!article) {
       c.status(404);
       return c.html("<div class=\"muted\">Article not found.</div>");
     }
@@ -363,14 +619,8 @@ export function createApp(runtime: RuntimeContext): Hono {
     );
 
     try {
-      const summary = await summarizeSingleItem(item, runtime.env);
-      runtime.repo.saveArticleSummary(item.id, summary);
-      const updated = runtime.repo.getArticleListItemById(item.id);
-      if (!updated) {
-        c.status(500);
-        return c.html("<div class=\"muted\">Article summary was created but the card could not be reloaded.</div>");
-      }
-      return c.html(renderArticleCard(updated, { view: "digested", query }));
+      const summarized = await generateArticleSummary(runtime, itemId, currentUserId);
+      return c.html(renderArticleCard(summarized.item, { view: "digested", query }));
     } catch {
       c.status(500);
       return c.html("<div class=\"muted\">Article digest failed. Check server logs.</div>");
@@ -427,6 +677,27 @@ export function createApp(runtime: RuntimeContext): Hono {
     }
   });
 
+  app.post("/api/digests/preview", async (c) => {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const effective = resolveEffectiveProviderConfig({
+      env: runtime.env,
+      repo: runtime.repo,
+      currentUserId
+    });
+
+    try {
+      const preview = await previewDigest(runtime, effective.providerConfig, effective.source);
+      return c.json(preview);
+    } catch (error) {
+      if (error instanceof LockBusyError) {
+        c.status(409);
+        return c.json({ error: "Digest preview is unavailable while another job is running." });
+      }
+      c.status(500);
+      return c.json({ error: "Digest preview failed." });
+    }
+  });
+
   app.post("/api/articles/refresh", async (c) => {
     try {
       const result = await refreshRawItems(runtime);
@@ -442,17 +713,25 @@ export function createApp(runtime: RuntimeContext): Hono {
   });
 
   app.post("/api/articles/:id/summarize", async (c) => {
-    const item = runtime.repo.getRawItemById(Number(c.req.param("id")));
-    if (!item) {
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const itemId = Number(c.req.param("id"));
+    const article = runtime.repo.getArticleListItemById(itemId);
+    if (!article) {
       c.status(404);
       return c.json({ error: "Article not found." });
     }
-    const summary = await summarizeSingleItem(item, runtime.env);
-    runtime.repo.saveArticleSummary(item.id, summary);
-    return c.json({
-      item: runtime.repo.getArticleListItemById(item.id) ?? item,
-      summary
-    });
+
+    try {
+      const summarized = await generateArticleSummary(runtime, itemId, currentUserId);
+      return c.json({
+        item: summarized.item,
+        summary: summarized.summary,
+        previewOnly: summarized.previewOnly
+      });
+    } catch {
+      c.status(500);
+      return c.json({ error: "Article digest failed." });
+    }
   });
 
   app.get("/api/health", (c) => {
