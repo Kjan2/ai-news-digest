@@ -5,6 +5,7 @@ import type {
   ArticleQuery,
   ArticleSummaryRecord,
   DigestEntryRecord,
+  DigestKind,
   DigestRecord,
   JobRunRecord,
   JobRunSourceResultRecord,
@@ -20,7 +21,10 @@ import type {
 
 interface DigestRow {
   id: number;
+  digest_kind: DigestKind;
   digest_date: string;
+  period_start: string;
+  period_end: string;
   revision: number;
   content_hash: string;
   created_at: string;
@@ -79,6 +83,7 @@ const ARTICLE_ROWS_CTE = `
   WITH latest_digest AS (
     SELECT digest_date
     FROM digests
+    WHERE digest_kind = 'daily'
     ORDER BY digest_date DESC, revision DESC
     LIMIT 1
   ),
@@ -87,7 +92,7 @@ const ARTICLE_ROWS_CTE = `
       cluster_items.raw_item_id AS raw_item_id,
       latest_digest.digest_date AS digest_date
     FROM latest_digest
-    JOIN clusters ON clusters.digest_date = latest_digest.digest_date
+    JOIN clusters ON clusters.digest_kind = 'daily' AND clusters.digest_date = latest_digest.digest_date
     JOIN cluster_items ON cluster_items.cluster_id = clusters.id
   ),
   article_rows AS (
@@ -426,17 +431,51 @@ export class Repository {
     return ids;
   }
 
-  replaceClusters(digestDate: string, clusters: StoryCluster[], rawItemIdsByUrl: Map<string, number>): void {
+  listRawItemsPublishedBetween(startIso: string, endExclusiveIso: string): RawItem[] {
+    const rows = this.db
+      .prepare(`
+        SELECT source_id, guid, canonical_url, source_url, title, published_at, content_text, source_name, source_category
+        FROM raw_items
+        WHERE published_at >= ?
+          AND published_at < ?
+        ORDER BY published_at DESC
+      `)
+      .all(startIso, endExclusiveIso) as Array<{
+        source_id: string;
+        guid: string;
+        canonical_url: string;
+        source_url: string;
+        title: string;
+        published_at: string;
+        content_text: string;
+        source_name: string;
+        source_category: RawItem["sourceCategory"];
+      }>;
+
+    return rows.map((row) => ({
+      sourceId: row.source_id,
+      guid: row.guid,
+      canonicalUrl: row.canonical_url,
+      sourceUrl: row.source_url,
+      title: row.title,
+      publishedAt: row.published_at,
+      contentText: row.content_text,
+      sourceName: row.source_name,
+      sourceCategory: row.source_category
+    }));
+  }
+
+  replaceClusters(digestKind: DigestKind, digestDate: string, clusters: StoryCluster[], rawItemIdsByUrl: Map<string, number>): void {
     const deleteClusterItems = this.db.prepare(`
       DELETE FROM cluster_items
-      WHERE cluster_id IN (SELECT id FROM clusters WHERE digest_date = ?)
+      WHERE cluster_id IN (SELECT id FROM clusters WHERE digest_kind = ? AND digest_date = ?)
     `);
-    const deleteClusters = this.db.prepare("DELETE FROM clusters WHERE digest_date = ?");
+    const deleteClusters = this.db.prepare("DELETE FROM clusters WHERE digest_kind = ? AND digest_date = ?");
     const insertCluster = this.db.prepare(`
       INSERT INTO clusters (
-        digest_date, cluster_key, title, canonical_url, category, score, published_at, source_links_json, created_at
+        digest_kind, digest_date, cluster_key, title, canonical_url, category, score, published_at, source_links_json, created_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertClusterItem = this.db.prepare(`
       INSERT OR IGNORE INTO cluster_items (cluster_id, raw_item_id)
@@ -444,11 +483,12 @@ export class Repository {
     `);
 
     const transaction = this.db.transaction(() => {
-      deleteClusterItems.run(digestDate);
-      deleteClusters.run(digestDate);
+      deleteClusterItems.run(digestKind, digestDate);
+      deleteClusters.run(digestKind, digestDate);
 
       for (const cluster of clusters) {
         const result = insertCluster.run(
+          digestKind,
           digestDate,
           cluster.key,
           cluster.title,
@@ -472,16 +512,24 @@ export class Repository {
     transaction();
   }
 
-  saveDigest(digestDate: string, entries: DigestEntryRecord[], contentHash: string): { changed: boolean; id: number; revision: number } {
+  saveDigest(
+    digestKind: DigestKind,
+    digestDate: string,
+    periodStart: string,
+    periodEnd: string,
+    entries: DigestEntryRecord[],
+    contentHash: string
+  ): { changed: boolean; id: number; revision: number } {
     const latest = this.db
       .prepare(`
         SELECT id, revision, content_hash
         FROM digests
-        WHERE digest_date = ?
+        WHERE digest_kind = ?
+          AND digest_date = ?
         ORDER BY revision DESC
         LIMIT 1
       `)
-      .get(digestDate) as { id: number; revision: number; content_hash: string } | undefined;
+      .get(digestKind, digestDate) as { id: number; revision: number; content_hash: string } | undefined;
 
     if (latest && latest.content_hash === contentHash) {
       return {
@@ -493,8 +541,8 @@ export class Repository {
 
     const revision = latest ? latest.revision + 1 : 1;
     const insertDigest = this.db.prepare(`
-      INSERT INTO digests (digest_date, revision, content_hash, item_count, created_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO digests (digest_kind, digest_date, period_start, period_end, revision, content_hash, item_count, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertEntry = this.db.prepare(`
       INSERT INTO digest_entries (
@@ -505,7 +553,10 @@ export class Repository {
 
     const transaction = this.db.transaction(() => {
       const digestResult = insertDigest.run(
+        digestKind,
         digestDate,
+        periodStart,
+        periodEnd,
         revision,
         contentHash,
         entries.length,
@@ -538,43 +589,46 @@ export class Repository {
     };
   }
 
-  getLatestDigest(): DigestRecord | null {
+  getLatestDigest(digestKind: DigestKind = "daily"): DigestRecord | null {
     const row = this.db
       .prepare(`
-        SELECT id, digest_date, revision, content_hash, created_at
+        SELECT id, digest_kind, digest_date, period_start, period_end, revision, content_hash, created_at
         FROM digests
+        WHERE digest_kind = ?
         ORDER BY digest_date DESC, revision DESC
         LIMIT 1
       `)
-      .get() as DigestRow | undefined;
+      .get(digestKind) as DigestRow | undefined;
 
     return row ? this.mapDigest(row) : null;
   }
 
-  getDigestByDate(digestDate: string): DigestRecord | null {
+  getDigestByDate(digestDate: string, digestKind: DigestKind = "daily"): DigestRecord | null {
     const row = this.db
       .prepare(`
-        SELECT id, digest_date, revision, content_hash, created_at
+        SELECT id, digest_kind, digest_date, period_start, period_end, revision, content_hash, created_at
         FROM digests
-        WHERE digest_date = ?
+        WHERE digest_kind = ?
+          AND digest_date = ?
         ORDER BY revision DESC
         LIMIT 1
       `)
-      .get(digestDate) as DigestRow | undefined;
+      .get(digestKind, digestDate) as DigestRow | undefined;
 
     return row ? this.mapDigest(row) : null;
   }
 
-  listArchiveDates(limit = 30): string[] {
+  listArchiveDates(digestKind: DigestKind = "daily", limit = 30): string[] {
     const rows = this.db
       .prepare(`
         SELECT digest_date
         FROM digests
+        WHERE digest_kind = ?
         GROUP BY digest_date
         ORDER BY digest_date DESC
         LIMIT ?
       `)
-      .all(limit) as Array<{ digest_date: string }>;
+      .all(digestKind, limit) as Array<{ digest_date: string }>;
 
     return rows.map((row) => row.digest_date);
   }
@@ -937,7 +991,10 @@ export class Repository {
 
     return {
       id: row.id,
+      digestKind: row.digest_kind,
       digestDate: row.digest_date,
+      periodStart: row.period_start,
+      periodEnd: row.period_end,
       revision: row.revision,
       contentHash: row.content_hash,
       createdAt: row.created_at,

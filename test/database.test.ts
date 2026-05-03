@@ -117,3 +117,81 @@ test("encrypted provider payloads round-trip and do not store plaintext api keys
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("digest kind migration preserves daily rows and allows overlapping weekly rows", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "ai-news-digest-db-"));
+  const filename = path.join(tempDir, "legacy-digests.sqlite");
+  const legacyDb = new Database(filename);
+
+  legacyDb.exec(`
+    CREATE TABLE digests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      digest_date TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      item_count INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(digest_date, revision)
+    );
+    CREATE TABLE digest_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      digest_id INTEGER NOT NULL REFERENCES digests(id) ON DELETE CASCADE,
+      rank INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      short_summary TEXT NOT NULL,
+      long_summary TEXT NOT NULL,
+      why_it_matters TEXT NOT NULL,
+      tags_json TEXT NOT NULL,
+      canonical_url TEXT NOT NULL,
+      source_links_json TEXT NOT NULL,
+      UNIQUE(digest_id, rank)
+    );
+    CREATE TABLE clusters (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      digest_date TEXT NOT NULL,
+      cluster_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      canonical_url TEXT NOT NULL,
+      category TEXT NOT NULL,
+      score REAL NOT NULL,
+      published_at TEXT NOT NULL,
+      source_links_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(digest_date, cluster_key)
+    );
+    CREATE TABLE cluster_items (
+      cluster_id INTEGER NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+      raw_item_id INTEGER NOT NULL REFERENCES raw_items(id) ON DELETE CASCADE,
+      PRIMARY KEY (cluster_id, raw_item_id)
+    );
+  `);
+  legacyDb.prepare(`
+    INSERT INTO digests (digest_date, revision, content_hash, item_count, created_at)
+    VALUES ('2026-04-20', 1, 'daily-hash', 0, '2026-04-20T09:00:00.000Z')
+  `).run();
+  legacyDb.close();
+
+  const db = openDatabase(filename);
+  try {
+    const row = db
+      .prepare("SELECT digest_kind, digest_date, period_start, period_end FROM digests")
+      .get() as { digest_kind: string; digest_date: string; period_start: string; period_end: string };
+    assert.deepEqual(row, {
+      digest_kind: "daily",
+      digest_date: "2026-04-20",
+      period_start: "2026-04-20",
+      period_end: "2026-04-20"
+    });
+
+    db.prepare(`
+      INSERT INTO digests (digest_kind, digest_date, period_start, period_end, revision, content_hash, item_count, created_at)
+      VALUES ('weekly', '2026-04-20', '2026-04-20', '2026-04-26', 1, 'weekly-hash', 0, '2026-04-27T09:30:00.000Z')
+    `).run();
+
+    const count = db.prepare("SELECT COUNT(*) AS count FROM digests WHERE digest_date = '2026-04-20'").get() as { count: number };
+    assert.equal(count.count, 2);
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

@@ -25,6 +25,98 @@ function backfillJobTypes(db: Database.Database): void {
   `);
 }
 
+function migrateDigestKindTables(db: Database.Database): void {
+  if (!hasColumn(db, "digests", "digest_kind")) {
+    db.pragma("foreign_keys = OFF");
+    db.exec(`
+      BEGIN;
+
+      ALTER TABLE digests RENAME TO digests_old;
+      CREATE TABLE digests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        digest_kind TEXT NOT NULL DEFAULT 'daily',
+        digest_date TEXT NOT NULL,
+        period_start TEXT NOT NULL,
+        period_end TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        item_count INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(digest_kind, digest_date, revision)
+      );
+      INSERT INTO digests (
+        id, digest_kind, digest_date, period_start, period_end, revision, content_hash, item_count, created_at
+      )
+      SELECT id, 'daily', digest_date, digest_date, digest_date, revision, content_hash, item_count, created_at
+      FROM digests_old;
+
+      ALTER TABLE digest_entries RENAME TO digest_entries_old;
+      CREATE TABLE digest_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        digest_id INTEGER NOT NULL REFERENCES digests(id) ON DELETE CASCADE,
+        rank INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        short_summary TEXT NOT NULL,
+        long_summary TEXT NOT NULL,
+        why_it_matters TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        canonical_url TEXT NOT NULL,
+        source_links_json TEXT NOT NULL,
+        UNIQUE(digest_id, rank)
+      );
+      INSERT INTO digest_entries
+      SELECT * FROM digest_entries_old;
+
+      DROP TABLE digest_entries_old;
+      DROP TABLE digests_old;
+      COMMIT;
+    `);
+    db.pragma("foreign_keys = ON");
+  }
+
+  if (!hasColumn(db, "clusters", "digest_kind")) {
+    db.pragma("foreign_keys = OFF");
+    db.exec(`
+      BEGIN;
+
+      ALTER TABLE clusters RENAME TO clusters_old;
+      CREATE TABLE clusters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        digest_kind TEXT NOT NULL DEFAULT 'daily',
+        digest_date TEXT NOT NULL,
+        cluster_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        canonical_url TEXT NOT NULL,
+        category TEXT NOT NULL,
+        score REAL NOT NULL,
+        published_at TEXT NOT NULL,
+        source_links_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(digest_kind, digest_date, cluster_key)
+      );
+      INSERT INTO clusters (
+        id, digest_kind, digest_date, cluster_key, title, canonical_url, category, score, published_at, source_links_json, created_at
+      )
+      SELECT id, 'daily', digest_date, cluster_key, title, canonical_url, category, score, published_at, source_links_json, created_at
+      FROM clusters_old;
+
+      ALTER TABLE cluster_items RENAME TO cluster_items_old;
+      CREATE TABLE cluster_items (
+        cluster_id INTEGER NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+        raw_item_id INTEGER NOT NULL REFERENCES raw_items(id) ON DELETE CASCADE,
+        PRIMARY KEY (cluster_id, raw_item_id)
+      );
+      INSERT INTO cluster_items
+      SELECT * FROM cluster_items_old;
+
+      DROP TABLE cluster_items_old;
+      DROP TABLE clusters_old;
+      COMMIT;
+    `);
+    db.pragma("foreign_keys = ON");
+  }
+}
+
 export function openDatabase(filename: string): Database.Database {
   const db = new Database(filename);
   db.pragma("journal_mode = WAL");
@@ -69,6 +161,7 @@ export function openDatabase(filename: string): Database.Database {
 
     CREATE TABLE IF NOT EXISTS clusters (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      digest_kind TEXT NOT NULL DEFAULT 'daily',
       digest_date TEXT NOT NULL,
       cluster_key TEXT NOT NULL,
       title TEXT NOT NULL,
@@ -78,7 +171,7 @@ export function openDatabase(filename: string): Database.Database {
       published_at TEXT NOT NULL,
       source_links_json TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      UNIQUE(digest_date, cluster_key)
+      UNIQUE(digest_kind, digest_date, cluster_key)
     );
 
     CREATE TABLE IF NOT EXISTS cluster_items (
@@ -89,12 +182,15 @@ export function openDatabase(filename: string): Database.Database {
 
     CREATE TABLE IF NOT EXISTS digests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      digest_kind TEXT NOT NULL DEFAULT 'daily',
       digest_date TEXT NOT NULL,
+      period_start TEXT NOT NULL,
+      period_end TEXT NOT NULL,
       revision INTEGER NOT NULL,
       content_hash TEXT NOT NULL,
       item_count INTEGER NOT NULL,
       created_at TEXT NOT NULL,
-      UNIQUE(digest_date, revision)
+      UNIQUE(digest_kind, digest_date, revision)
     );
 
     CREATE TABLE IF NOT EXISTS digest_entries (
@@ -143,6 +239,7 @@ export function openDatabase(filename: string): Database.Database {
     );
   `);
 
+  migrateDigestKindTables(db);
   ensureColumn(db, "job_runs", "job_type", "TEXT");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_job_runs_job_type_id

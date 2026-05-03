@@ -5,6 +5,7 @@ export type ArticleSummaryFilter = "all" | "digested" | "raw";
 export type ArticleInclusionFilter = "all" | "latest_digest" | "not_in_latest_digest";
 export type JobType = "fetch" | "digest";
 export type JobRunSourceStatus = "success" | "empty" | "error";
+export type DigestKind = "daily" | "weekly";
 
 export interface SourceConfig {
   id: string;
@@ -100,9 +101,27 @@ export interface SummarizedCluster {
 
 export type SummarySource = "model" | "fallback";
 
+export interface SummaryAttemptDiagnostics {
+  stage: "initial" | "repair" | "rewrite";
+  parseStatus?: "valid" | "invalid_json" | "invalid_shape";
+  recoveryKind?: "local_shape_coercion" | "local_label_parse" | "remote_repair";
+  qualityIssues?: string[];
+  providerFailureKind?: "http_error" | "request_error" | "timeout" | "invalid_response_shape" | "empty_content" | "provider_error_payload";
+  httpStatus?: number;
+  providerErrorCode?: string;
+  modelCapability?: "json_mode" | "best_effort_json" | "unsupported" | "unknown";
+  modelCapabilityReason?: string;
+  responseFormatKind?: "json_schema" | "json_object" | "none";
+  retriedWithoutResponseFormat?: boolean;
+  responseFormatRetryHttpStatus?: number;
+  responseFormatRetryErrorCode?: string;
+  rateLimitRetryCount?: number;
+}
+
 export interface SummaryDiagnostics {
   source: SummarySource;
   fallbackReason: string | null;
+  attempts?: SummaryAttemptDiagnostics[];
 }
 
 export interface SummarizedClusterResult extends SummarizedCluster {
@@ -146,7 +165,10 @@ export interface DigestEntryRecord extends SummarizedCluster {
 
 export interface DigestRecord {
   id: number;
+  digestKind: DigestKind;
   digestDate: string;
+  periodStart: string;
+  periodEnd: string;
   revision: number;
   contentHash: string;
   createdAt: string;
@@ -155,7 +177,10 @@ export interface DigestRecord {
 
 export interface DigestPreviewRecord {
   previewOnly: true;
+  digestKind: DigestKind;
   digestDate: string;
+  periodStart: string;
+  periodEnd: string;
   generatedAt: string;
   entryCount: number;
   entries: DigestEntryRecord[];
@@ -209,6 +234,7 @@ export interface RuntimeEnv {
   backupDir: string;
   lockPath: string;
   digestSize: number;
+  weeklyDigestSize: number;
   llmBaseUrl: string | null;
   llmApiKey: string | null;
   llmModel: string | null;
@@ -219,7 +245,10 @@ export interface RuntimeEnv {
 
 export interface PipelineResult {
   status: "success" | "degraded" | "unchanged" | "no_items";
+  digestKind: DigestKind;
   digestDate: string;
+  periodStart: string;
+  periodEnd: string;
   digestRevision: number | null;
   entryCount: number;
   fallbackCount: number;

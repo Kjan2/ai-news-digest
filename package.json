@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/src/server.js",
     "digest": "tsx src/jobs/runDigest.ts",
+    "digest:weekly": "tsx src/jobs/runDigest.ts --weekly",
     "inspect": "node --import tsx src/scripts/inspect.ts",
     "test": "node --import tsx --test test/**/*.test.ts"
   },

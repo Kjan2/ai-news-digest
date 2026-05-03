@@ -2,15 +2,19 @@ import type { DigestRecord, RuntimeEnv } from "../types.js";
 import { truncateText } from "../utils/text.js";
 
 function buildTelegramMessage(appBaseUrl: string, digest: DigestRecord): string {
+  const label = digest.digestKind === "weekly" ? "weekly AI digest" : "AI digest";
+  const href = digest.digestKind === "weekly"
+    ? `${appBaseUrl}/digests/weekly/${digest.digestDate}`
+    : `${appBaseUrl}/digest/${digest.digestDate}`;
   const lines = [
-    `AI digest for ${digest.digestDate}`,
+    `${label} for ${digest.digestDate}`,
     ""
   ];
 
   for (const entry of digest.entries.slice(0, 5)) {
     lines.push(`${entry.rank}. ${entry.title}`);
     lines.push(truncateText(entry.shortSummary, 180));
-    lines.push(`${appBaseUrl}/digest/${digest.digestDate}`);
+    lines.push(href);
     lines.push("");
   }
 

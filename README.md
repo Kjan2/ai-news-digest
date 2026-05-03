@@ -25,6 +25,7 @@ Run one digest job manually:
 
 ```bash
 npm run digest
+npm run digest:weekly
 ```
 
 Fetch only raw articles without generating a full digest:
@@ -57,17 +58,25 @@ JSON endpoints:
 - `GET /api/health`
 - `GET /api/digests/latest`
 - `GET /api/digests/:date`
+- `GET /api/digests/daily/latest`
+- `GET /api/digests/weekly/latest`
+- `GET /api/digests/daily/:date`
+- `GET /api/digests/weekly/:date`
 - `GET /api/sources`
 - `GET /api/articles`
 - `POST /api/articles/refresh`
 - `POST /api/articles/:id/summarize`
 - `POST /api/digests/preview`
+- `POST /api/digests/daily/preview`
+- `POST /api/digests/weekly/preview`
 - `POST /api/refresh`
+- `POST /api/digests/daily/refresh`
+- `POST /api/digests/weekly/refresh`
 
 ## Production shape
 
 - Run the web process with `systemd`.
-- Schedule `npm run digest` with the included timer unit.
+- Schedule `npm run digest` and `npm run digest:weekly` with the included timer units.
 - Put `nginx` basic auth in front of the app and forward `X-Forwarded-User: $remote_user`.
 - Configure `USER_PROVIDER_SETTINGS_SECRET` if you want authenticated reverse-proxy users to save encrypted per-user OpenAI-compatible provider settings.
 

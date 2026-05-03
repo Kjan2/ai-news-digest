@@ -5,10 +5,13 @@ import type {
   ArticleListItem,
   ArticleQuery,
   ArticleSummaryFilter,
+  DigestKind,
   PreviewArticleSummary,
   ProviderConfig,
+  RawItem,
   SourceCategory,
-  SummarizedCluster
+  SummarizedCluster,
+  SummarizedClusterResult
 } from "../lib/types.js";
 import { LockBusyError } from "../lib/utils/lock.js";
 import { previewDigest, refreshRawItems, runDigestPipeline } from "../jobs/runDigest.js";
@@ -22,14 +25,15 @@ import {
   resolveCurrentUserId,
   resolveEffectiveProviderConfig
 } from "../lib/providerSettings.js";
-import { summarizeSingleItem, validateProviderConfig } from "../lib/summarizer/openaiCompatible.js";
+import { logFallbackSummaryDiagnostics } from "../lib/summarizer/diagnostics.js";
+import { summarizeSingleItemWithDiagnostics, validateProviderConfig } from "../lib/summarizer/openaiCompatible.js";
 import {
   renderArticleCard,
   renderArticleReaderPanel,
   renderArticleReaderPage,
   renderArticlesPanel,
   renderArticlesPage,
-  renderDigestPreviewPanel,
+  renderDigestModePanel,
   renderDigestStatusPartial,
   renderDigestPage,
   renderProviderSettingsPage,
@@ -185,6 +189,20 @@ function buildPreviewArticle(item: ArticleListItem, summary: SummarizedCluster, 
   };
 }
 
+function stripSummaryDiagnostics(summary: SummarizedClusterResult): SummarizedCluster {
+  const { diagnostics: _diagnostics, ...compatibleSummary } = summary;
+  return compatibleSummary;
+}
+
+function logArticleFallback(item: RawItem, summary: SummarizedClusterResult): void {
+  logFallbackSummaryDiagnostics({
+    scope: "article",
+    title: item.title,
+    url: item.canonicalUrl,
+    diagnostics: summary.diagnostics
+  });
+}
+
 async function generateArticleSummary(runtime: RuntimeContext, itemId: number, currentUserId: string | null): Promise<{
   item: ArticleListItem;
   summary: SummarizedCluster;
@@ -201,7 +219,9 @@ async function generateArticleSummary(runtime: RuntimeContext, itemId: number, c
     repo: runtime.repo,
     currentUserId
   });
-  const summary = await summarizeSingleItem(rawItem, effective.providerConfig);
+  const diagnosticSummary = await summarizeSingleItemWithDiagnostics(rawItem, effective.providerConfig);
+  logArticleFallback(rawItem, diagnosticSummary);
+  const summary = stripSummaryDiagnostics(diagnosticSummary);
 
   if (effective.previewOnly) {
     return {
@@ -241,7 +261,9 @@ async function ensureArticleSummary(runtime: RuntimeContext, itemId: number, cur
     if (!rawItem) {
       throw new Error("Article not found.");
     }
-    const summary = await summarizeSingleItem(rawItem, effective.providerConfig);
+    const diagnosticSummary = await summarizeSingleItemWithDiagnostics(rawItem, effective.providerConfig);
+    logArticleFallback(rawItem, diagnosticSummary);
+    const summary = stripSummaryDiagnostics(diagnosticSummary);
     return buildPreviewArticle(article, summary, effective.source);
   }
 
@@ -261,6 +283,23 @@ function requireCurrentUser(runtime: RuntimeContext, currentUserId: string | nul
   }
 
   return null;
+}
+
+function hasSavedUserProvider(runtime: RuntimeContext, currentUserId: string | null): boolean {
+  if (!currentUserId || !runtime.env.userProviderSettingsSecret) {
+    return false;
+  }
+
+  const stored = runtime.repo.getStoredUserProviderSettings(currentUserId);
+  if (!stored) {
+    return false;
+  }
+
+  try {
+    return readStoredUserProviderConfig(stored, runtime.env.userProviderSettingsSecret) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function parseProviderForm(form: FormData, existingProvider: ProviderConfig | null): ProviderConfig {
@@ -284,6 +323,14 @@ function parseProviderForm(form: FormData, existingProvider: ProviderConfig | nu
   }
 }
 
+function parseDigestKind(value: string | undefined): DigestKind | null {
+  return value === "daily" || value === "weekly" ? value : null;
+}
+
+function getDigestKindParam(value: string | undefined): DigestKind {
+  return parseDigestKind(value) ?? "daily";
+}
+
 export function createApp(runtime: RuntimeContext): Hono {
   const app = new Hono();
 
@@ -295,18 +342,63 @@ export function createApp(runtime: RuntimeContext): Hono {
 
   app.get("/digests", (c) => {
     const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
-    const digest = runtime.repo.getLatestDigest();
-    const archiveDates = runtime.repo.listArchiveDates();
+    const digest = runtime.repo.getLatestDigest("daily");
+    const archiveDates = runtime.repo.listArchiveDates("daily");
     const siteStatus = runtime.repo.getSiteStatus();
-    return c.html(renderDigestPage({ digest, archiveDates, siteStatus, currentUserId }));
+    return c.html(
+      renderDigestPage({
+        digest,
+        archiveDates,
+        siteStatus,
+        currentUserId,
+        showModeSwitcher: true,
+        hasUsableSavedProvider: hasSavedUserProvider(runtime, currentUserId)
+      })
+    );
+  });
+
+  app.get("/digests/:kind", (c) => {
+    const kind = parseDigestKind(c.req.param("kind"));
+    if (!kind) {
+      c.status(404);
+      return c.html("<div class=\"muted\">Digest kind not found.</div>");
+    }
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const digest = runtime.repo.getLatestDigest(kind);
+    const archiveDates = runtime.repo.listArchiveDates(kind);
+    const siteStatus = runtime.repo.getSiteStatus();
+    return c.html(
+      renderDigestPage({
+        digest,
+        digestKind: kind,
+        archiveDates,
+        siteStatus,
+        currentUserId,
+        showModeSwitcher: true,
+        hasUsableSavedProvider: hasSavedUserProvider(runtime, currentUserId)
+      })
+    );
   });
 
   app.get("/digest/:date", (c) => {
     const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
-    const digest = runtime.repo.getDigestByDate(c.req.param("date"));
-    const archiveDates = runtime.repo.listArchiveDates();
+    const digest = runtime.repo.getDigestByDate(c.req.param("date"), "daily");
+    const archiveDates = runtime.repo.listArchiveDates("daily");
     const siteStatus = runtime.repo.getSiteStatus();
-    return c.html(renderDigestPage({ digest, archiveDates, siteStatus, currentUserId }));
+    return c.html(renderDigestPage({ digest, archiveDates, siteStatus, currentUserId, showModeSwitcher: false }));
+  });
+
+  app.get("/digests/:kind/:date", (c) => {
+    const kind = parseDigestKind(c.req.param("kind"));
+    if (!kind) {
+      c.status(404);
+      return c.html("<div class=\"muted\">Digest kind not found.</div>");
+    }
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const digest = runtime.repo.getDigestByDate(c.req.param("date"), kind);
+    const archiveDates = runtime.repo.listArchiveDates(kind);
+    const siteStatus = runtime.repo.getSiteStatus();
+    return c.html(renderDigestPage({ digest, digestKind: kind, archiveDates, siteStatus, currentUserId, showModeSwitcher: false }));
   });
 
   app.get("/sources", (c) => {
@@ -468,7 +560,7 @@ export function createApp(runtime: RuntimeContext): Hono {
 
   app.post("/refresh", async (c) => {
     try {
-      const result = await runDigestPipeline(runtime);
+      const result = await runDigestPipeline(runtime, { kind: "daily" });
       return c.html(renderDigestStatusPartial(result.message));
     } catch (error) {
       if (error instanceof LockBusyError) {
@@ -482,6 +574,18 @@ export function createApp(runtime: RuntimeContext): Hono {
 
   app.post("/digests/preview", async (c) => {
     const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const digest = runtime.repo.getLatestDigest("daily");
+    if (!hasSavedUserProvider(runtime, currentUserId)) {
+      return c.html(
+        renderDigestModePanel({
+          digest,
+          activeMode: "database",
+          showModeSwitcher: true,
+          hasUsableSavedProvider: false
+        })
+      );
+    }
+
     const effective = resolveEffectiveProviderConfig({
       env: runtime.env,
       repo: runtime.repo,
@@ -489,15 +593,116 @@ export function createApp(runtime: RuntimeContext): Hono {
     });
 
     try {
-      const preview = await previewDigest(runtime, effective.providerConfig, effective.source);
-      return c.html(renderDigestPreviewPanel(preview));
+      const preview = await previewDigest(runtime, effective.providerConfig, effective.source, "daily");
+      return c.html(
+        renderDigestModePanel({
+          digest,
+          previewDigest: preview,
+          activeMode: "preview",
+          showModeSwitcher: true,
+          hasUsableSavedProvider: true
+        })
+      );
     } catch (error) {
       if (error instanceof LockBusyError) {
         c.status(409);
-        return c.html(renderDigestPreviewPanel(null, "Digest preview is unavailable while another job is running."));
+        return c.html(
+          renderDigestModePanel({
+            digest,
+            activeMode: "database",
+            statusMessage: "Digest preview is unavailable while another job is running.",
+            showModeSwitcher: true,
+            hasUsableSavedProvider: true
+          })
+        );
       }
       c.status(500);
-      return c.html(renderDigestPreviewPanel(null, "Digest preview failed. Check server logs."));
+      return c.html(
+        renderDigestModePanel({
+          digest,
+          activeMode: "database",
+          statusMessage: "Digest preview failed. Check server logs.",
+          showModeSwitcher: true,
+          hasUsableSavedProvider: true
+        })
+      );
+    }
+  });
+
+  app.post("/digests/:kind/preview", async (c) => {
+    const kind = getDigestKindParam(c.req.param("kind"));
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const digest = runtime.repo.getLatestDigest(kind);
+    if (!hasSavedUserProvider(runtime, currentUserId)) {
+      return c.html(
+        renderDigestModePanel({
+          digest,
+          digestKind: kind,
+          activeMode: "database",
+          showModeSwitcher: true,
+          hasUsableSavedProvider: false
+        })
+      );
+    }
+
+    const effective = resolveEffectiveProviderConfig({
+      env: runtime.env,
+      repo: runtime.repo,
+      currentUserId
+    });
+
+    try {
+      const preview = await previewDigest(runtime, effective.providerConfig, effective.source, kind);
+      return c.html(
+        renderDigestModePanel({
+          digest,
+          digestKind: kind,
+          previewDigest: preview,
+          activeMode: "preview",
+          showModeSwitcher: true,
+          hasUsableSavedProvider: true
+        })
+      );
+    } catch (error) {
+      if (error instanceof LockBusyError) {
+        c.status(409);
+        return c.html(
+          renderDigestModePanel({
+            digest,
+            digestKind: kind,
+            activeMode: "database",
+            statusMessage: "Digest preview is unavailable while another job is running.",
+            showModeSwitcher: true,
+            hasUsableSavedProvider: true
+          })
+        );
+      }
+      c.status(500);
+      return c.html(
+        renderDigestModePanel({
+          digest,
+          digestKind: kind,
+          activeMode: "database",
+          statusMessage: "Digest preview failed. Check server logs.",
+          showModeSwitcher: true,
+          hasUsableSavedProvider: true
+        })
+      );
+    }
+  });
+
+  app.post("/digests/:kind/refresh", async (c) => {
+    const kind = getDigestKindParam(c.req.param("kind"));
+    try {
+      const result = await runDigestPipeline(runtime, { kind });
+      return c.html(renderDigestStatusPartial(result.message));
+    } catch (error) {
+      if (error instanceof LockBusyError) {
+        c.status(409);
+        return c.html(renderDigestStatusPartial("Digest run already in progress."));
+      }
+      c.status(500);
+      return c.html(renderDigestStatusPartial("Digest refresh failed. Check server logs."));
     }
   });
 
@@ -637,7 +842,7 @@ export function createApp(runtime: RuntimeContext): Hono {
   });
 
   app.get("/api/digests/latest", (c) => {
-    const digest = runtime.repo.getLatestDigest();
+    const digest = runtime.repo.getLatestDigest("daily");
     if (!digest) {
       c.status(404);
       return c.json({ error: "No digest available yet." });
@@ -646,7 +851,27 @@ export function createApp(runtime: RuntimeContext): Hono {
   });
 
   app.get("/api/digests/:date", (c) => {
-    const digest = runtime.repo.getDigestByDate(c.req.param("date"));
+    const digest = runtime.repo.getDigestByDate(c.req.param("date"), "daily");
+    if (!digest) {
+      c.status(404);
+      return c.json({ error: "Digest not found for requested date." });
+    }
+    return c.json(digest);
+  });
+
+  app.get("/api/digests/:kind/latest", (c) => {
+    const kind = getDigestKindParam(c.req.param("kind"));
+    const digest = runtime.repo.getLatestDigest(kind);
+    if (!digest) {
+      c.status(404);
+      return c.json({ error: "No digest available yet." });
+    }
+    return c.json(digest);
+  });
+
+  app.get("/api/digests/:kind/:date", (c) => {
+    const kind = getDigestKindParam(c.req.param("kind"));
+    const digest = runtime.repo.getDigestByDate(c.req.param("date"), kind);
     if (!digest) {
       c.status(404);
       return c.json({ error: "Digest not found for requested date." });
@@ -665,7 +890,22 @@ export function createApp(runtime: RuntimeContext): Hono {
 
   app.post("/api/refresh", async (c) => {
     try {
-      const result = await runDigestPipeline(runtime);
+      const result = await runDigestPipeline(runtime, { kind: "daily" });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof LockBusyError) {
+        c.status(409);
+        return c.json({ error: "Digest run already in progress." });
+      }
+      c.status(500);
+      return c.json({ error: "Digest refresh failed." });
+    }
+  });
+
+  app.post("/api/digests/:kind/refresh", async (c) => {
+    const kind = getDigestKindParam(c.req.param("kind"));
+    try {
+      const result = await runDigestPipeline(runtime, { kind });
       return c.json(result);
     } catch (error) {
       if (error instanceof LockBusyError) {
@@ -686,7 +926,29 @@ export function createApp(runtime: RuntimeContext): Hono {
     });
 
     try {
-      const preview = await previewDigest(runtime, effective.providerConfig, effective.source);
+      const preview = await previewDigest(runtime, effective.providerConfig, effective.source, "daily");
+      return c.json(preview);
+    } catch (error) {
+      if (error instanceof LockBusyError) {
+        c.status(409);
+        return c.json({ error: "Digest preview is unavailable while another job is running." });
+      }
+      c.status(500);
+      return c.json({ error: "Digest preview failed." });
+    }
+  });
+
+  app.post("/api/digests/:kind/preview", async (c) => {
+    const kind = getDigestKindParam(c.req.param("kind"));
+    const currentUserId = resolveRequestUserId(c.req.header("X-Forwarded-User"));
+    const effective = resolveEffectiveProviderConfig({
+      env: runtime.env,
+      repo: runtime.repo,
+      currentUserId
+    });
+
+    try {
+      const preview = await previewDigest(runtime, effective.providerConfig, effective.source, kind);
       return c.json(preview);
     } catch (error) {
       if (error instanceof LockBusyError) {

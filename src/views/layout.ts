@@ -166,10 +166,13 @@ export function renderLayout(options: {
           justify-content: center;
           min-height: 38px;
           padding: 0 14px;
+          border: 0;
           border-radius: 999px;
+          background: transparent;
           color: var(--muted);
           text-decoration: none;
           font-weight: 700;
+          cursor: pointer;
         }
         .layout-switch__option--active {
           background: var(--accent-soft);
@@ -680,7 +683,6 @@ export function renderLayout(options: {
       <main${options.mainClass ? ` class="${escapeHtml(options.mainClass)}"` : ""}>
         <div class="header">
           <div class="header-title">
-            <p class="muted">Lean VPS-first AI coverage</p>
             <h1>${escapeHtml(options.heading)}</h1>
           </div>
           <nav>

@@ -66,6 +66,25 @@ function buildFeedXml(title: string, link: string): string {
     </rss>`;
 }
 
+function createDigestEntry(overrides: Partial<DigestEntryRecord> = {}): DigestEntryRecord {
+  return {
+    rank: overrides.rank ?? 1,
+    title: overrides.title ?? "Stored digest title",
+    shortSummary: overrides.shortSummary ?? "Stored digest short summary with enough detail for route assertions.",
+    longSummary: overrides.longSummary ?? "Stored digest long summary with enough supporting detail for the default database digest panel.",
+    whyItMatters: overrides.whyItMatters ?? "Stored digest why-it-matters text that is long enough for tests.",
+    tags: overrides.tags ?? ["industry"],
+    canonicalUrl: overrides.canonicalUrl ?? "https://example.com/stored-digest",
+    sourceLinks: overrides.sourceLinks ?? [
+      {
+        sourceId: "openai-news",
+        sourceName: "OpenAI News",
+        url: "https://example.com/stored-digest"
+      }
+    ]
+  };
+}
+
 function createRawItem(overrides: Partial<RawItem> & Pick<RawItem, "canonicalUrl" | "sourceUrl" | "title">): RawItem {
   const {
     canonicalUrl,
@@ -112,8 +131,11 @@ function addLatestDigestMembership(runtime: ReturnType<typeof createRuntime>, it
     ]
   };
 
-  runtime.repo.replaceClusters(digestDate, [cluster], ids);
+  runtime.repo.replaceClusters("daily", digestDate, [cluster], ids);
   runtime.repo.saveDigest(
+    "daily",
+    digestDate,
+    digestDate,
     digestDate,
     [
       {
@@ -200,6 +222,65 @@ test("digest page renders without a digest", async () => {
     const html = await response.text();
     assert.equal(response.status, 200);
     assert.match(html, /No digest yet/);
+    assert.match(html, /Database digest/);
+    assert.match(html, /layout-switch__option--active">Database digest/);
+    assert.doesNotMatch(html, /Preview-only digest/);
+    assert.doesNotMatch(html, /Preview digest only/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("digest page defaults to the stored database digest panel", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    userProviderSettingsSecret: "test-secret"
+  });
+  try {
+    runtime.repo.saveDigest("daily", "2026-04-29", "2026-04-29", "2026-04-29", [createDigestEntry()], "stored-digest-hash");
+    saveUserProviderSettings(runtime, "alice", {
+      baseUrl: "https://user-provider.example/v1",
+      apiKey: "user-key-9999",
+      model: "user-model"
+    });
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/digests", {
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /Database digest/);
+    assert.match(html, /Preview with my model/);
+    assert.match(html, /layout-switch__option--active">Database digest/);
+    assert.match(html, /Stored digest short summary/);
+    assert.doesNotMatch(html, /Preview-only digest/);
+    assert.doesNotMatch(html, /Preview digest only/);
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("archive digest page does not show the preview mode switcher", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    userProviderSettingsSecret: "test-secret"
+  });
+  try {
+    runtime.repo.saveDigest("daily", "2026-04-29", "2026-04-29", "2026-04-29", [createDigestEntry()], "stored-digest-hash");
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/digest/2026-04-29", {
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /Stored digest short summary/);
+    assert.doesNotMatch(html, /Database digest/);
+    assert.doesNotMatch(html, /Preview with my model/);
   } finally {
     runtime.db.close();
     cleanup();
@@ -239,7 +320,7 @@ test("digest api returns latest stored digest", async () => {
         ]
       }
     ];
-    runtime.repo.saveDigest("2026-04-29", entries, "hash-1");
+    runtime.repo.saveDigest("daily", "2026-04-29", "2026-04-29", "2026-04-29", entries, "hash-1");
 
     const app = createApp(runtime);
     const response = await app.request("http://localhost/api/digests/latest");
@@ -247,6 +328,80 @@ test("digest api returns latest stored digest", async () => {
     const payload = await response.json() as { digestDate: string; entries: Array<{ title: string }> };
     assert.equal(payload.digestDate, "2026-04-29");
     assert.equal(payload.entries[0]?.title, "Test title");
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("weekly digest routes and api return the latest weekly archive", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.saveDigest(
+      "daily",
+      "2026-04-20",
+      "2026-04-20",
+      "2026-04-20",
+      [createDigestEntry({ title: "Daily overlapping digest" })],
+      "daily-overlap"
+    );
+    runtime.repo.saveDigest(
+      "weekly",
+      "2026-04-20",
+      "2026-04-20",
+      "2026-04-26",
+      [createDigestEntry({ title: "Weekly overlapping digest" })],
+      "weekly-overlap"
+    );
+
+    const app = createApp(runtime);
+    const pageResponse = await app.request("http://localhost/digests/weekly");
+    const html = await pageResponse.text();
+    assert.equal(pageResponse.status, 200);
+    assert.match(html, /Weekly Digest/);
+    assert.match(html, /April 20-26, 2026/);
+    assert.match(html, /Weekly overlapping digest/);
+    assert.doesNotMatch(html, /Daily overlapping digest/);
+
+    const apiResponse = await app.request("http://localhost/api/digests/weekly/latest");
+    assert.equal(apiResponse.status, 200);
+    const payload = await apiResponse.json() as { digestKind: string; digestDate: string; periodEnd: string; entries: Array<{ title: string }> };
+    assert.equal(payload.digestKind, "weekly");
+    assert.equal(payload.digestDate, "2026-04-20");
+    assert.equal(payload.periodEnd, "2026-04-26");
+    assert.equal(payload.entries[0]?.title, "Weekly overlapping digest");
+  } finally {
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("legacy digest routes remain daily-only", async () => {
+  const { runtime, cleanup } = createTestRuntime();
+  try {
+    runtime.repo.saveDigest(
+      "daily",
+      "2026-04-20",
+      "2026-04-20",
+      "2026-04-20",
+      [createDigestEntry({ title: "Daily route digest" })],
+      "daily-route"
+    );
+    runtime.repo.saveDigest(
+      "weekly",
+      "2026-04-20",
+      "2026-04-20",
+      "2026-04-26",
+      [createDigestEntry({ title: "Weekly route digest" })],
+      "weekly-route"
+    );
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/api/digests/latest");
+    assert.equal(response.status, 200);
+    const payload = await response.json() as { digestKind: string; entries: Array<{ title: string }> };
+    assert.equal(payload.digestKind, "daily");
+    assert.equal(payload.entries[0]?.title, "Daily route digest");
   } finally {
     runtime.db.close();
     cleanup();
@@ -579,6 +734,9 @@ test("digest page renders supporting source links", async () => {
   const { runtime, cleanup } = createTestRuntime();
   try {
     runtime.repo.saveDigest(
+      "daily",
+      "2026-04-29",
+      "2026-04-29",
       "2026-04-29",
       [
         {
@@ -656,6 +814,11 @@ test("status strip warns when the latest fetch had source failures", async () =>
 
 test("single article summarize api returns a fallback summary when llm is not configured", async () => {
   const { runtime, cleanup } = createTestRuntime();
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args) => {
+    warnings.push(args.map(String).join(" "));
+  };
   try {
     runtime.repo.recordRawItems([
       {
@@ -683,9 +846,111 @@ test("single article summarize api returns a fallback summary when llm is not co
       summary: { tags: string[] };
     };
     assert.ok(payload.summary.tags.includes("fallback"));
+    assert.equal("diagnostics" in payload.summary, false);
     assert.ok(payload.item.summary);
     assert.match(payload.item.summary.shortSummary, /developers using AI APIs/);
+    assert.ok(warnings.some((warning) => warning.includes("[summary-fallback]") && warning.includes("scope=article")));
+    assert.ok(warnings.some((warning) => warning.includes("reason=provider_not_configured")));
   } finally {
+    console.warn = originalWarn;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("digest refresh logs fallback diagnostics and keeps API responses diagnostic-free", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    llmBaseUrl: "https://provider.example/v1",
+    llmApiKey: "test-key",
+    llmModel: "test-model"
+  });
+  runtime.env.digestSize = 1;
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const originalInfo = console.info;
+  const warnings: string[] = [];
+  const infos: string[] = [];
+
+  console.warn = (...args) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  console.info = (...args) => {
+    infos.push(args.map(String).join(" "));
+  };
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("/chat/completions")) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: "insufficient_quota",
+            message: "Provider quota exceeded"
+          }
+        }),
+        {
+          status: 429,
+          headers: {
+            "content-type": "application/json"
+          }
+        }
+      );
+    }
+
+    return new Response(
+      buildFeedXml(`Digest feed item for ${url}`, `${url.replace(/\/+$/, "")}/digest-story`),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/rss+xml"
+        }
+      }
+    );
+  };
+
+  try {
+    const app = createApp(runtime);
+    const refreshResponse = await app.request("http://localhost/api/refresh", {
+      method: "POST"
+    });
+    assert.equal(refreshResponse.status, 200);
+    const refreshPayload = await refreshResponse.json() as {
+      fallbackCount: number;
+      fallbackReasons: string[];
+    };
+    assert.equal(refreshPayload.fallbackCount, 1);
+    assert.deepEqual(refreshPayload.fallbackReasons, ["provider_request_failed"]);
+
+    assert.ok(warnings.some((warning) =>
+      warning.includes("[summary-fallback]") &&
+      warning.includes("scope=digest") &&
+      warning.includes("reason=provider_request_failed") &&
+      warning.includes("provider=http_error") &&
+      warning.includes("status=429") &&
+      warning.includes("code=insufficient_quota")
+    ));
+    assert.ok(infos.some((info) =>
+      info.includes("[digest-summary]") &&
+      info.includes("model_count=0") &&
+      info.includes("fallback_count=1") &&
+      info.includes("provider_request_failed:1")
+    ));
+
+    const digestResponse = await app.request("http://localhost/api/digests/latest");
+    assert.equal(digestResponse.status, 200);
+    const digestPayload = await digestResponse.json() as {
+      entries: Array<Record<string, unknown>>;
+    };
+    assert.equal(digestPayload.entries.length, 1);
+    assert.equal("diagnostics" in digestPayload.entries[0]!, false);
+
+    const dbColumns = runtime.db
+      .prepare("PRAGMA table_info(digest_entries)")
+      .all() as Array<{ name: string }>;
+    assert.equal(dbColumns.some((column) => column.name === "diagnostics"), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.warn = originalWarn;
+    console.info = originalInfo;
     runtime.db.close();
     cleanup();
   }
@@ -1189,6 +1454,116 @@ test("full digest preview uses the saved user provider and does not create share
       clusterItems: 0,
       jobRuns: 0
     });
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("html digest preview returns unified preview panel with saved user provider", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    llmBaseUrl: "https://global-provider.example/v1",
+    llmApiKey: "global-key",
+    llmModel: "global-model",
+    userProviderSettingsSecret: "test-secret"
+  });
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("/chat/completions")) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  title: "HTML preview digest entry",
+                  shortSummary: "HTML preview short summary generated by the saved user provider.",
+                  longSummary: "HTML preview long summary generated during the manual preview flow.",
+                  whyItMatters: "This verifies the unified preview panel.",
+                  tags: ["industry"]
+                })
+              }
+            }
+          ]
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json"
+          }
+        }
+      );
+    }
+
+    return new Response(buildFeedXml(`Feed item for ${url}`, `${url.replace(/\/+$/, "")}/story`), {
+      status: 200,
+      headers: {
+        "content-type": "application/rss+xml"
+      }
+    });
+  };
+
+  try {
+    saveUserProviderSettings(runtime, "alice", {
+      baseUrl: "https://user-provider.example/v1",
+      apiKey: "user-key-9999",
+      model: "user-model"
+    });
+
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/digests/preview", {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /id="digest-mode-panel"/);
+    assert.match(html, /Database digest/);
+    assert.match(html, /layout-switch__option layout-switch__option--active"[^>]*>Preview with my model/);
+    assert.match(html, /HTML preview short summary/);
+    assert.match(html, /Preview only/);
+    assert.doesNotMatch(html, /Preview-only digest/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    runtime.db.close();
+    cleanup();
+  }
+});
+
+test("html digest preview without saved user provider returns settings hint and does not generate", async () => {
+  const { runtime, cleanup } = createTestRuntime({
+    llmBaseUrl: "https://global-provider.example/v1",
+    llmApiKey: "global-key",
+    llmModel: "global-model",
+    userProviderSettingsSecret: "test-secret"
+  });
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    return new Response("", { status: 500 });
+  };
+
+  try {
+    runtime.repo.saveDigest("daily", "2026-04-29", "2026-04-29", "2026-04-29", [createDigestEntry()], "stored-digest-hash");
+    const app = createApp(runtime);
+    const response = await app.request("http://localhost/digests/preview", {
+      method: "POST",
+      headers: {
+        "X-Forwarded-User": "alice"
+      }
+    });
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.equal(fetchCount, 0);
+    assert.match(html, /Preview with my model requires saved provider settings/);
+    assert.match(html, /href="\/settings\/provider"/);
+    assert.match(html, /Stored digest short summary/);
   } finally {
     globalThis.fetch = originalFetch;
     runtime.db.close();

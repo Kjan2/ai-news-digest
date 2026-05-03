@@ -3,6 +3,7 @@ import type {
   ArticleListResult,
   ArticleQuery,
   DigestEntryRecord,
+  DigestKind,
   ArticleSummaryView,
   DigestRecord,
   DigestPreviewRecord,
@@ -11,7 +12,7 @@ import type {
   UserProviderSettingsRecord
 } from "../lib/types.js";
 import { cleanArticleText, escapeHtml, selectMeaningfulExcerpt } from "../lib/utils/text.js";
-import { formatReadableDate, formatReadableTimestamp } from "../lib/utils/time.js";
+import { formatReadableDate, formatReadableDateRange, formatReadableTimestamp } from "../lib/utils/time.js";
 import { renderLayout } from "./layout.js";
 
 type ArticleView = "raw" | "digested";
@@ -87,7 +88,21 @@ function buildReaderLocation(itemId: number, returnTo: string, view?: ArticleVie
   return `/articles/${itemId}?${params.toString()}`;
 }
 
-function renderArchive(archiveDates: string[], activeDate: string | null): string {
+function digestPath(kind: DigestKind, date?: string): string {
+  const base = kind === "daily" ? "/digests/daily" : "/digests/weekly";
+  return date ? `${base}/${date}` : "/digests";
+}
+
+function renderKindSwitch(activeKind: DigestKind): string {
+  return `
+    <div class="layout-switch" role="group" aria-label="Digest frequency">
+      <a href="/digests/daily" class="layout-switch__option${activeKind === "daily" ? " layout-switch__option--active" : ""}">Daily</a>
+      <a href="/digests/weekly" class="layout-switch__option${activeKind === "weekly" ? " layout-switch__option--active" : ""}">Weekly</a>
+    </div>
+  `;
+}
+
+function renderArchive(archiveDates: string[], activeDate: string | null, kind: DigestKind): string {
   if (archiveDates.length === 0) {
     return "";
   }
@@ -96,7 +111,7 @@ function renderArchive(archiveDates: string[], activeDate: string | null): strin
     .map((date) =>
       date === activeDate
         ? `<strong>${escapeHtml(date)}</strong>`
-        : `<a href="/digest/${escapeHtml(date)}">${escapeHtml(date)}</a>`
+        : `<a href="${escapeHtml(digestPath(kind, date))}">${escapeHtml(date)}</a>`
     )
     .join(" · ");
 
@@ -541,72 +556,138 @@ function renderDigestEntries(entries: DigestEntryRecord[]): string {
     .join("");
 }
 
-export function renderDigestPreviewPanel(preview: DigestPreviewRecord | null, statusMessage?: string): string {
-  if (!preview) {
+function renderDigestModeSwitcher(options: {
+  digestKind: DigestKind;
+  activeMode: "database" | "preview";
+  showSwitcher: boolean;
+  hasUsableSavedProvider: boolean;
+}): string {
+  if (!options.showSwitcher) {
+    return "";
+  }
+
+  return `
+    <div class="layout-switch" role="group" aria-label="Digest mode">
+      <a href="${options.digestKind === "daily" ? "/digests/daily" : "/digests/weekly"}" class="layout-switch__option${options.activeMode === "database" ? " layout-switch__option--active" : ""}">Database digest</a>
+      <form hx-post="/digests/${options.digestKind}/preview" hx-target="#digest-mode-panel" hx-swap="outerHTML">
+        <button type="submit" class="layout-switch__option${options.activeMode === "preview" ? " layout-switch__option--active" : ""}" ${options.hasUsableSavedProvider ? "" : "disabled"}>Preview with my model</button>
+      </form>
+    </div>
+  `;
+}
+
+function renderPreviewProviderHint(): string {
+  return `
+    <p class="preview-note">Preview with my model requires saved provider settings. <a href="/settings/provider">Open provider settings</a>.</p>
+  `;
+}
+
+export function renderDigestModePanel(options: {
+  digest: DigestRecord | null;
+  digestKind?: DigestKind;
+  previewDigest?: DigestPreviewRecord | null;
+  activeMode?: "database" | "preview";
+  statusMessage?: string;
+  showModeSwitcher?: boolean;
+  hasUsableSavedProvider?: boolean;
+}): string {
+  const activeMode = options.activeMode ?? "database";
+  const digestKind = options.digestKind ?? options.digest?.digestKind ?? options.previewDigest?.digestKind ?? "daily";
+  const showModeSwitcher = options.showModeSwitcher ?? false;
+  const hasUsableSavedProvider = options.hasUsableSavedProvider ?? false;
+  const modeSwitcher = renderDigestModeSwitcher({
+    digestKind,
+    activeMode,
+    showSwitcher: showModeSwitcher,
+    hasUsableSavedProvider
+  });
+  const previewHint = showModeSwitcher && !hasUsableSavedProvider ? renderPreviewProviderHint() : "";
+
+  if (activeMode === "preview") {
+    const preview = options.previewDigest ?? null;
+    if (!preview) {
+      return `
+        <section id="digest-mode-panel" class="panel stack">
+          ${modeSwitcher}
+          ${previewHint}
+          ${options.statusMessage ? `<p class="status-message">${escapeHtml(options.statusMessage)}</p>` : ""}
+        </section>
+      `;
+    }
+
     return `
-      <section id="digest-preview-panel" class="panel stack">
-        <h2>Preview-only digest</h2>
-        <p class="preview-note">Run a personal preview here to fetch, cluster, and summarize without writing shared digest history or sending Telegram.</p>
-        ${statusMessage ? `<p class="status-message">${escapeHtml(statusMessage)}</p>` : ""}
+      <section id="digest-mode-panel" class="panel stack">
+        ${modeSwitcher}
+        <div class="stack-tight">
+          <h2>${escapeHtml(formatReadableDateRange(preview.periodStart, preview.periodEnd))}</h2>
+          <p class="preview-note"><strong>Preview only.</strong> Generated on ${escapeHtml(formatReadableTimestamp(preview.generatedAt))} using the saved user provider. Nothing in this panel was written to the shared archive.</p>
+          ${options.statusMessage ? `<p class="status-message">${escapeHtml(options.statusMessage)}</p>` : ""}
+        </div>
+        <p class="muted">${preview.entryCount} entries</p>
+        ${renderDigestEntries(preview.entries)}
+      </section>
+    `;
+  }
+
+  if (options.digest) {
+    return `
+      <section id="digest-mode-panel" class="panel stack">
+        ${modeSwitcher}
+        ${previewHint}
+        <h2>${escapeHtml(formatReadableDateRange(options.digest.periodStart, options.digest.periodEnd))}</h2>
+        <p class="muted">Revision ${options.digest.revision} · ${options.digest.entries.length} entries</p>
+        ${renderDigestEntries(options.digest.entries)}
       </section>
     `;
   }
 
   return `
-    <section id="digest-preview-panel" class="panel stack">
-      <div class="stack-tight">
-        <h2>Preview-only digest</h2>
-        <p class="preview-note"><strong>Preview only.</strong> Generated on ${escapeHtml(formatReadableTimestamp(preview.generatedAt))} using the ${escapeHtml(preview.providerSource === "user" ? "saved user provider" : "server default provider")}. Nothing in this panel was written to the shared archive.</p>
-        ${statusMessage ? `<p class="status-message">${escapeHtml(statusMessage)}</p>` : ""}
-      </div>
-      <p class="muted">${escapeHtml(formatReadableDate(preview.digestDate))} · ${preview.entryCount} entries</p>
-      ${renderDigestEntries(preview.entries)}
+    <section id="digest-mode-panel" class="panel stack">
+      ${modeSwitcher}
+      ${previewHint}
+      <h2>No digest yet</h2>
+      <p class="muted">Run the pipeline once to populate the first digest.</p>
     </section>
   `;
 }
 
 export function renderDigestPage(options: {
   digest: DigestRecord | null;
+  digestKind?: DigestKind;
   archiveDates: string[];
   siteStatus: SiteStatusSnapshot;
   statusMessage?: string;
   previewDigest?: DigestPreviewRecord | null;
   currentUserId?: string | null;
+  showModeSwitcher?: boolean;
+  hasUsableSavedProvider?: boolean;
 }): string {
   const activeDate = options.digest?.digestDate ?? null;
+  const digestKind = options.digestKind ?? options.digest?.digestKind ?? "daily";
   const content = `
     <section class="toolbar">
       <div class="toolbar__row">
-        <form hx-post="/refresh" hx-target="#digest-refresh-status" hx-swap="outerHTML">
-          <button type="submit">Build digest</button>
-        </form>
-        <form hx-post="/digests/preview" hx-target="#digest-preview-panel" hx-swap="outerHTML">
-          <button type="submit" class="button-link button-link--subtle">Preview digest only</button>
+        ${renderKindSwitch(digestKind)}
+        <form hx-post="/digests/${digestKind}/refresh" hx-target="#digest-refresh-status" hx-swap="outerHTML">
+          <button type="submit">Build ${digestKind} digest</button>
         </form>
         ${renderDigestStatus(options.statusMessage ?? "Run the full pipeline only when you need a fresh ranked digest.", "digest-refresh-status")}
       </div>
     </section>
-    ${renderDigestPreviewPanel(options.previewDigest ?? null)}
-    ${options.digest
-      ? `
-        <section class="panel stack">
-          <h2>${escapeHtml(formatReadableDate(options.digest.digestDate))}</h2>
-          <p class="muted">Revision ${options.digest.revision} · ${options.digest.entries.length} entries</p>
-          ${renderDigestEntries(options.digest.entries)}
-        </section>
-      `
-      : `
-        <section class="panel stack">
-          <h2>No digest yet</h2>
-          <p class="muted">Run the pipeline once to populate the first digest.</p>
-        </section>
-      `}
-    ${renderArchive(options.archiveDates, activeDate)}
+    ${renderDigestModePanel({
+      digest: options.digest,
+      digestKind,
+      previewDigest: options.previewDigest ?? null,
+      activeMode: options.previewDigest ? "preview" : "database",
+      showModeSwitcher: options.showModeSwitcher ?? false,
+      hasUsableSavedProvider: options.hasUsableSavedProvider ?? false
+    })}
+    ${renderArchive(options.archiveDates, activeDate, digestKind)}
   `;
 
   return renderLayout({
     title: options.digest ? `AI digest ${options.digest.digestDate}` : "AI digest",
-    heading: "Daily Digest",
+    heading: digestKind === "weekly" ? "Weekly Digest" : "Daily Digest",
     content,
     siteStatus: options.siteStatus,
     currentUserId: options.currentUserId
